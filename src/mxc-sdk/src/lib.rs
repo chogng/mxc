@@ -205,6 +205,7 @@ mod configs;
 mod dev;
 mod options;
 mod policy;
+mod restricted;
 mod sandbox;
 mod state_aware_sdk;
 
@@ -301,6 +302,12 @@ pub mod v1 {
             crate::wait_with_output(MxcProcess::new(process))
         }
     }
+
+    pub use crate::mxc_common::cmdline::{cmdline_from_argv_for_context, CommandLineContext};
+    pub use crate::mxc_common::filesystem_object::{
+        compare_existing_filesystem_objects, ExistingObjectComparison,
+    };
+    pub use crate::restricted::{prepare_restricted, RestrictedLaunch, RestrictedLaunchOptions};
 
     pub use crate::policy::{
         ClipboardPolicy, ContainerRequest, Containment, FilesystemPolicy, NetworkAction,

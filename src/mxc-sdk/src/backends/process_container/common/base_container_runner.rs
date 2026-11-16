@@ -17,6 +17,8 @@ use crate::learning_mode_core::{capture_diagnostics::CaptureAnalysis, AnalyzeErr
 use crate::learning_mode_windows::{
     EtlDenialAnalyzer, LearningModeApi, LearningModeError, LearningModeTraceSources,
 };
+use crate::mxc_common::mxc_error::{ApiFailure, MxcError};
+use windows::Win32::Foundation::ERROR_NOT_SUPPORTED;
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, SetHandleInformation, ERROR_CALL_NOT_IMPLEMENTED, E_NOTIMPL, HANDLE,
     HANDLE_FLAG_INHERIT, WAIT_OBJECT_0, WAIT_TIMEOUT,
@@ -48,7 +50,6 @@ use crate::mxc_common::models::{
     CaptureDenialsErrorOutput, CaptureDenialsOutput, ContainmentBackend, ExecutionRequest,
     FailurePhase, SandboxOutputMetadata, ScriptResponse,
 };
-use crate::mxc_common::mxc_error::MxcError;
 use crate::mxc_common::process_util::{
     create_std_pipes, InterruptiblePipeReader, OwnedHandle, PipeReadCanceller, PipeWriter,
     SendOwnedHandle,
@@ -72,8 +73,8 @@ use crate::process_container_common::launch_diagnostics::{
 };
 use crate::process_container_common::native_capture::CaptureSession;
 use crate::process_container_common::secenv::{
-    self, ProcessSecurityEnvironment, SecurityEnvironmentStartupInfo, SecurityEnvironmentSupport,
-    SecurityEnvironmentVersion, PROCESS_SECURITY_ENVIRONMENT_FLAG_NONE,
+    self, ProcessSecurityEnvironment, SecurityEnvironmentApi, SecurityEnvironmentStartupInfo,
+    SecurityEnvironmentSupport, SecurityEnvironmentVersion, PROCESS_SECURITY_ENVIRONMENT_FLAG_NONE,
     SECURITY_ENVIRONMENT_API_SET,
 };
 
@@ -143,8 +144,7 @@ fn build_child_env_block(request: &ExecutionRequest) -> Result<Option<Vec<u16>>,
 
 const CAPTURE_API_AVAILABLE_LOG: &str =
     "captureDenials: learning-mode trace API available (processmodel.dll)";
-const PSEC_ENUMERATE_PATHS_UNSUPPORTED_MSG: &str =
-    "processContainer.filesystem.enumeratePaths requires Process Security Environment contract version 1.1 \
+const PSEC_ENUMERATE_PATHS_UNSUPPORTED_MSG: &str = "processContainer.filesystem.enumeratePaths requires Process Security Environment contract version 1.1 \
      and QueryProcessSecurityEnvironmentSupport to advertise PSE_SUPPORT_FS_ENUMERATE; this OS \
      build does not support that policy, and enumeration-only access cannot fall back to \
      AppContainer enforcement";
@@ -191,6 +191,58 @@ impl std::error::Error for CaptureCleanupError {}
 /// enabled on this build (symbol present, capability gated off).
 fn is_api_not_implemented(err: u32) -> bool {
     err == ERROR_CALL_NOT_IMPLEMENTED.0 || err == E_NOTIMPL.0 as u32
+}
+
+fn hresult_from_win32(code: u32) -> u32 {
+    if code == 0 {
+        0
+    } else {
+        (code & 0x0000_ffff) | 0x8007_0000
+    }
+}
+
+fn psec_probe_error(error: LearningModeError) -> MxcError {
+    let unsupported = match &error {
+        LearningModeError::ApiSetUnavailable { .. } | LearningModeError::ExportMissing { .. } => {
+            true
+        }
+        LearningModeError::HResultCall { code, .. } => {
+            let code = *code as u32;
+            code == E_NOTIMPL.0 as u32
+                || code == hresult_from_win32(ERROR_CALL_NOT_IMPLEMENTED.0)
+                || code == hresult_from_win32(ERROR_NOT_SUPPORTED.0)
+        }
+        LearningModeError::ApiCall { code, .. } => {
+            *code == ERROR_CALL_NOT_IMPLEMENTED.0 || *code == ERROR_NOT_SUPPORTED.0
+        }
+        LearningModeError::DllLoad(_) | LearningModeError::InvalidInput { .. } => false,
+    };
+    let failure = match &error {
+        LearningModeError::ApiSetUnavailable { api_set, .. } => {
+            Some(ApiFailure::new(format!("IsApiSetImplemented({api_set})")))
+        }
+        LearningModeError::DllLoad(_) => Some(ApiFailure::new("LoadLibraryExW(processmodel.dll)")),
+        LearningModeError::ExportMissing { export, .. } => {
+            Some(ApiFailure::new(format!("GetProcAddress({export})")))
+        }
+        LearningModeError::HResultCall { function, code } => {
+            Some(ApiFailure::new(*function).with_native_code(format!("0x{:08X}", *code as u32)))
+        }
+        LearningModeError::ApiCall { function, code } => {
+            Some(ApiFailure::new(*function).with_native_code(code.to_string()))
+        }
+        LearningModeError::InvalidInput { .. } => None,
+    };
+    let message = error.to_string();
+    let mut result = if unsupported {
+        MxcError::unsupported_containment(message)
+    } else {
+        MxcError::backend_unavailable(message)
+    };
+    if let Some(failure) = failure {
+        result = result.with_api_failure(failure);
+    }
+    result
 }
 
 trait CaptureSessionOps {
@@ -266,7 +318,9 @@ impl BaseContainerRequestDecision {
     pub(crate) fn rejection_message(self) -> Option<&'static str> {
         match self {
             Self::Serviceable => None,
-            Self::Unavailable => Some("Windows ProcessContainer is unavailable: PSEC is not enabled"),
+            Self::Unavailable => {
+                Some("Windows ProcessContainer is unavailable: PSEC is not enabled")
+            }
             Self::PolicyIncompatible => Some(
                 "Windows ProcessContainer cannot enforce the requested LPAC or legacy network.proxy policy",
             ),
@@ -307,6 +361,84 @@ impl Default for BaseContainerRunner {
 }
 
 impl BaseContainerRunner {
+    /// Verifies that PSEC can implement this exact request without starting the
+    /// user command. Confirmed missing capabilities return UnsupportedContainment;
+    /// API, resource and cleanup failures retain their operation and native code.
+    pub fn require_psec(request: &ExecutionRequest) -> Result<(), MxcError> {
+        if request.policy.least_privilege_mode {
+            return Err(MxcError::unsupported_containment(
+                "PSEC does not support the requested least-privilege process mode",
+            ));
+        }
+        if request.policy.network_proxy.is_enabled()
+            && !request.policy.runtime_network_proxy_specified
+        {
+            return Err(MxcError::unsupported_containment(
+                "PSEC requires the runtime proxy contract for proxied networking",
+            ));
+        }
+
+        let api = SecurityEnvironmentApi::load().map_err(psec_probe_error)?;
+        let version = Self::choose_min_required_psec_version_for_request(request);
+        if !api
+            .supports_version(u32::from(version.major), u32::from(version.minor))
+            .map_err(psec_probe_error)?
+        {
+            return Err(MxcError::unsupported_containment(
+                "the required PSEC contract is unavailable",
+            ));
+        }
+        for (requested, capability, message) in [
+            (
+                !request.policy.denied_paths.is_empty(),
+                SecurityEnvironmentSupport::FileSystemDeny,
+                "PSEC cannot enforce the requested denied paths",
+            ),
+            (
+                !request.policy.enumerate_paths.is_empty(),
+                SecurityEnvironmentSupport::FileSystemEnumerate,
+                PSEC_ENUMERATE_PATHS_UNSUPPORTED_MSG,
+            ),
+        ] {
+            if requested && !api.query_support(capability).map_err(psec_probe_error)? {
+                return Err(MxcError::unsupported_containment(message));
+            }
+        }
+        let capture_network_decisions = if request.policy.capture_denials.is_some() {
+            LearningModeApi::load()
+                .map_err(psec_probe_error)?
+                .trace_sources()
+                .includes_network()
+        } else {
+            false
+        };
+        let specification =
+            build_psec_v1_security_environment_spec(request, version, capture_network_decisions);
+        if request.policy.capture_denials.is_some() {
+            let session =
+                CaptureSession::begin(&specification, PROCESS_SECURITY_ENVIRONMENT_FLAG_NONE)
+                    .map_err(psec_probe_error)?;
+            let startup = SecurityEnvironmentStartupInfo::new(
+                STARTUPINFOW::default(),
+                session.environment(),
+                &[],
+            );
+            let cleanup = session.finish(None);
+            // Both operations run before their results are returned, so failed
+            // startup preparation still closes the trace and environment.
+            startup.map(drop).map_err(psec_probe_error)?;
+            cleanup.map_err(psec_probe_error)?;
+            return Ok(());
+        }
+        let environment = api
+            .create(&specification, PROCESS_SECURITY_ENVIRONMENT_FLAG_NONE)
+            .map_err(psec_probe_error)?;
+        let startup =
+            SecurityEnvironmentStartupInfo::new(STARTUPINFOW::default(), environment.raw(), &[]);
+        environment.close();
+        startup.map(drop).map_err(psec_probe_error)
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -663,19 +795,19 @@ impl BaseContainerRunner {
                 h_stdin = match unsafe { GetStdHandle(STD_INPUT_HANDLE) } {
                     Ok(h) => h,
                     Err(e) => {
-                        return Err(ScriptResponse::error(&format!("GetStdHandle(STDIN): {e}")))
+                        return Err(ScriptResponse::error(&format!("GetStdHandle(STDIN): {e}")));
                     }
                 };
                 h_stdout = match unsafe { GetStdHandle(STD_OUTPUT_HANDLE) } {
                     Ok(h) => h,
                     Err(e) => {
-                        return Err(ScriptResponse::error(&format!("GetStdHandle(STDOUT): {e}")))
+                        return Err(ScriptResponse::error(&format!("GetStdHandle(STDOUT): {e}")));
                     }
                 };
                 h_stderr = match unsafe { GetStdHandle(STD_ERROR_HANDLE) } {
                     Ok(h) => h,
                     Err(e) => {
-                        return Err(ScriptResponse::error(&format!("GetStdHandle(STDERR): {e}")))
+                        return Err(ScriptResponse::error(&format!("GetStdHandle(STDERR): {e}")));
                     }
                 };
 
@@ -3781,8 +3913,12 @@ mod tests {
             let mut request = ExecutionRequest::default();
             match decision {
                 DeniedPathsUnsupported => request.policy.denied_paths.push(r"C:\denied".into()),
-                EnumeratePathsUnsupported => request.policy.enumerate_paths.push(r"C:\enumerate".into()),
-                NativeCaptureUnavailable => request.policy.capture_denials = Some(Default::default()),
+                EnumeratePathsUnsupported => {
+                    request.policy.enumerate_paths.push(r"C:\enumerate".into())
+                }
+                NativeCaptureUnavailable => {
+                    request.policy.capture_denials = Some(Default::default())
+                }
                 _ => unreachable!("only unsupported capability decisions are exercised"),
             }
             assert_eq!(
@@ -3800,3 +3936,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "psec_tests.rs"]
+mod psec_tests;

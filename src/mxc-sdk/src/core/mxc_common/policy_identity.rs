@@ -247,6 +247,8 @@ fn policy_projection(request: &ExecutionRequest) -> Value {
         source_contract: _excluded_source_contract,
         // Requested containment is telemetry attribution, not the resolved policy.
         requested_sandbox_kind: _excluded_requested_sandbox_kind,
+        // Host-resolved launcher location does not change sandbox policy.
+        bubblewrap_executable: _excluded_bubblewrap_executable,
         container_id,
         working_directory,
         script_timeout,

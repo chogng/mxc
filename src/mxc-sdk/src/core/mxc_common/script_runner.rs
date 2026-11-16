@@ -32,11 +32,18 @@ impl RunCancellation {
 
     pub fn begin(&self) {
         // Preserve a request that arrived before a new run, but reset a reused runner.
-        let _ = self.0.fetch_update(
-            std::sync::atomic::Ordering::AcqRel,
-            std::sync::atomic::Ordering::Acquire,
-            |state| (state & Self::COMPLETE != 0).then_some(0),
-        );
+        let mut state = self.0.load(std::sync::atomic::Ordering::Acquire);
+        while state & Self::COMPLETE != 0 {
+            match self.0.compare_exchange_weak(
+                state,
+                0,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(current) => state = current,
+            }
+        }
     }
 
     pub fn complete(&self) {

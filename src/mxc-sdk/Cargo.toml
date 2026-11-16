@@ -1,4 +1,5 @@
 [package]
+workspace = ".."
 name = "mxc-sdk"
 version.workspace = true
 edition.workspace = true
@@ -84,6 +85,9 @@ serde_json.workspace = true
 sha2.workspace = true
 uuid.workspace = true
 zip = { version = "9", default-features = false, features = ["deflate"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.4", features = ["process"] }
 
 [dev-dependencies]
 filetime = "0.2"

@@ -18,7 +18,7 @@ use std::fmt::Write as FmtWrite;
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -231,7 +231,12 @@ impl BubblewrapScriptRunner {
         // Execution validation deliberately bypasses the advisory success
         // cache: a prior platform-support query must not approve a different
         // executable after `PATH` or its contents change.
-        self.validate_prepared_with_probe(request, bwrap_version::probe_bwrap_uncached)
+        self.validate_prepared_with_probe(request, || {
+            match request.bubblewrap_executable.as_deref() {
+                Some(path) => bwrap_version::probe_bwrap_at(path),
+                None => bwrap_version::probe_bwrap_uncached(),
+            }
+        })
     }
 
     /// `validate_prepared` with an injectable environment probe.
@@ -601,7 +606,7 @@ impl BubblewrapScriptRunner {
                 ) {
                     Ok(network) => Some(network),
                     Err(error) => {
-                        return Err(ScriptResponse::failed(FailurePhase::LaunchFailed, &error))
+                        return Err(ScriptResponse::failed(FailurePhase::LaunchFailed, &error));
                     }
                 }
             }
@@ -635,7 +640,7 @@ impl BubblewrapScriptRunner {
                         Some(network)
                     }
                     Err(error) => {
-                        return Err(ScriptResponse::failed(FailurePhase::LaunchFailed, &error))
+                        return Err(ScriptResponse::failed(FailurePhase::LaunchFailed, &error));
                     }
                 }
             }
@@ -694,6 +699,10 @@ impl BubblewrapScriptRunner {
             args.len()
         );
 
+        // A PTY already supplies the controlling session used by foreground jobs.
+        if !matches!(stdio, StdioMode::Pty(_)) {
+            args.insert(0, "--new-session".into());
+        }
         // 3. Spawn `bwrap`.
         let mut command = Command::new(&bwrap);
         command.args(&args);
@@ -881,6 +890,7 @@ impl BubblewrapScriptRunner {
             timed_out: false,
             termination_error: None,
             _deny_mountpoints: deny_mountpoints,
+            reaped: false,
         })
     }
 }
@@ -889,6 +899,7 @@ impl BubblewrapScriptRunner {
 /// and the per-run private network state torn down once it exits.
 struct BwrapChild {
     _deny_mountpoints: Option<tempfile::TempDir>,
+    reaped: bool,
     /// The lock is what keeps [`ProviderMonitor`]'s thread from signalling a
     /// pid this side has already reaped.
     child: Arc<Mutex<Child>>,
@@ -912,6 +923,23 @@ struct BwrapChild {
 }
 
 impl BwrapChild {
+    fn reap(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let status = self.lock_child().wait()?;
+        self.reaped = true;
+        Ok(status)
+    }
+
+    fn observe_exit(&self) -> std::io::Result<Option<i32>> {
+        let child = &mut *self.lock_child();
+        if self.reaped {
+            child
+                .try_wait()
+                .map(|status| status.map(|status| status.code().unwrap_or(-1)))
+        } else {
+            crate::mxc_common::sandbox_process::poll_child_exit(child)
+        }
+    }
+
     fn lock_child(&self) -> MutexGuard<'_, Child> {
         self.child.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -971,7 +999,7 @@ impl BubblewrapSandboxProcess {
             .map(|timeout| self.inner.started + timeout);
         let mut interval = MIN_POLL;
         loop {
-            let exited = match self.inner.lock_child().try_wait() {
+            let exited = match self.inner.observe_exit() {
                 Ok(exited) => exited,
                 Err(error) => return BwrapOutcome::Io(error),
             };
@@ -1010,7 +1038,7 @@ impl BubblewrapSandboxProcess {
 
 /// How a `bwrap` run ended.
 enum BwrapOutcome {
-    Exited(ExitStatus),
+    Exited(i32),
     Timeout,
     ProviderLost,
     Io(std::io::Error),
@@ -1090,6 +1118,14 @@ impl SandboxProcess for BubblewrapSandboxProcess {
             })
     }
 
+    fn pty_interrupt(&self) -> std::io::Result<()> {
+        self.inner
+            .pty
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("process has no PTY"))?
+            .interrupt()
+    }
+
     fn pty_size(&self) -> std::io::Result<PtySize> {
         let size = self
             .inner
@@ -1131,8 +1167,8 @@ impl SandboxProcess for BubblewrapSandboxProcess {
                 "Bubblewrap: script timed out",
             ));
         }
-        if let Some(status) = self.inner.lock_child().try_wait()? {
-            return Ok(Some(status.code().unwrap_or(-1)));
+        if let Some(status) = self.inner.observe_exit()? {
+            return Ok(Some(status));
         }
         if self
             .inner
@@ -1161,17 +1197,17 @@ impl SandboxProcess for BubblewrapSandboxProcess {
     }
 
     fn kill(&mut self) -> std::io::Result<()> {
-        // No-op once the child has exited and been reaped: its pid/pgid can be
-        // recycled, so signaling it could hit an unrelated process (group). A
-        // reaped `Child` returns its cached status here without a syscall.
-        let mut child = self.inner.lock_child();
-        if child.try_wait()?.is_some() {
+        if self.inner.reaped {
             return Ok(());
         }
+        // Exit observation keeps the leader PID reserved until group cleanup finishes.
+        let mut child = self.inner.lock_child();
         if self.inner.group {
             group_kill(&mut child)
-        } else {
+        } else if crate::mxc_common::sandbox_process::poll_child_exit(&child)?.is_none() {
             child.kill()
+        } else {
+            Ok(())
         }
     }
 
@@ -1184,6 +1220,7 @@ impl SandboxProcess for BubblewrapSandboxProcess {
             Ok(_) => {
                 drop(child);
                 self.inner.timed_out = true;
+                self.inner.reaped = true;
                 Ok(())
             }
             Err(WaitError::Timeout) => Err(std::io::Error::new(
@@ -1221,7 +1258,9 @@ impl SandboxProcess for BubblewrapSandboxProcess {
             let _ = self.kill();
             {
                 let mut child = self.inner.lock_child();
-                let _ = wait_with_timeout(&mut child, Some(Duration::from_secs(5)));
+                let reaped = wait_with_timeout(&mut child, Some(Duration::from_secs(5))).is_ok();
+                drop(child);
+                self.inner.reaped = reaped;
             }
             Err(std::io::Error::other(format!(
                 "Bubblewrap: failed to prepare PTY output draining: {error}"
@@ -1235,10 +1274,13 @@ impl SandboxProcess for BubblewrapSandboxProcess {
             ))
         } else {
             match self.await_outcome() {
-                BwrapOutcome::Exited(status) => Ok(status.code().unwrap_or(-1)),
+                BwrapOutcome::Exited(status) => {
+                    self.inner.monitor.take();
+                    self.kill().and_then(|()| self.inner.reap()).map(|_| status)
+                }
                 BwrapOutcome::ProviderLost => {
                     let _ = self.kill();
-                    let _ = self.inner.lock_child().wait();
+                    let _ = self.inner.reap();
                     Err(std::io::Error::other(self.lost_provider_message()))
                 }
                 BwrapOutcome::Timeout => {
@@ -1264,7 +1306,7 @@ impl SandboxProcess for BubblewrapSandboxProcess {
                     // `run_teardown()` removes the iptables/proxy enforcement out
                     // from under it.
                     let _ = self.kill();
-                    let _ = self.inner.lock_child().wait();
+                    let _ = self.inner.reap();
                     Err(std::io::Error::other(format!(
                         "Bubblewrap: wait failed: {error}"
                     )))
@@ -1294,7 +1336,7 @@ impl Drop for BubblewrapSandboxProcess {
         // a zombie. `kill()` group-kills in `Pipes` mode and relies on
         // `--die-with-parent` otherwise, then we reap.
         let _ = self.kill();
-        let _ = self.inner.lock_child().wait();
+        let _ = self.inner.reap();
         self.run_teardown();
     }
 }

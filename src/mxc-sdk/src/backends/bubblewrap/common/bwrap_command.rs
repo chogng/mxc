@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use crate::mxc_common::filesystem_resolve::FsIntent;
 use crate::mxc_common::models::ContainerPolicy;
 use crate::mxc_common::models::{ExecutionRequest, NetworkAction, ProxyAddress};
-use crate::mxc_common::proxy_env::{is_managed_proxy_key, PROXY_SET_KEYS};
+use crate::mxc_common::proxy_env::is_managed_proxy_key;
 
 /// The fixed prefix of the command bwrap is asked to run.
 ///
@@ -948,6 +948,16 @@ pub(crate) fn build_args_classified_with_mode(
                 }
             }
         }
+        // A root grant must not replace the namespace's private devices or procfs.
+        // Recreate them here so deeper grants and denials retain their precedence.
+        if mount.destination == "/" && mount.intent != FsIntent::Denied {
+            args.extend([
+                "--dev".into(),
+                "/dev".into(),
+                "--proc".into(),
+                "/proc".into(),
+            ]);
+        }
     }
 
     // Links are recreated after the policy mounts, which could otherwise hide
@@ -985,12 +995,16 @@ pub(crate) fn build_args_classified_with_mode(
     // Cooperating tools route through the externally managed proxy; raw
     // sockets cannot bypass the namespace-local default-DROP chain.
     //
-    // We deliberately do NOT set NO_PROXY here. Exempting any destination
-    // would let cooperating clients bypass the configured proxy policy.
-    if let Some(addr) = proxy_address {
-        let url = addr.to_url();
-        for key in PROXY_SET_KEYS {
-            args.extend(["--setenv".into(), (*key).into(), url.clone()]);
+    if let Some(address) = proxy_address {
+        for entry in crate::mxc_common::proxy_env::apply_cooperative_proxy_env(
+            &resolved_env(request),
+            &address.to_url(),
+        ) {
+            if let Some((key, value)) = entry.split_once('=') {
+                if is_managed_proxy_key(key) {
+                    args.extend(["--setenv".into(), key.into(), value.into()]);
+                }
+            }
         }
     }
 
@@ -1014,6 +1028,38 @@ mod tests {
             script_code: "echo hello".into(),
             working_directory: "/home/user".into(),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn root_grants_keep_private_devices_before_deeper_denials() {
+        for writable in [false, true] {
+            let mut request = base_request();
+            if writable {
+                request.policy.readwrite_paths = vec!["/".into()];
+            } else {
+                request.policy.readonly_paths = vec!["/".into()];
+            }
+            request.policy.denied_paths = vec!["/dev/private".into()];
+            let args = build_args_classified(&request, None, &HashSet::new());
+            let root = args
+                .windows(3)
+                .position(|part| part == [if writable { "--bind" } else { "--ro-bind" }, "/", "/"])
+                .unwrap();
+            let devices = args
+                .windows(2)
+                .rposition(|part| part == ["--dev", "/dev"])
+                .unwrap();
+            let procfs = args
+                .windows(2)
+                .rposition(|part| part == ["--proc", "/proc"])
+                .unwrap();
+            let denied = args
+                .windows(2)
+                .position(|part| part == ["--tmpfs", "/dev/private"])
+                .unwrap();
+            assert!(root < devices && root < procfs);
+            assert!(devices < denied && procfs < denied);
         }
     }
 

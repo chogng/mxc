@@ -951,7 +951,7 @@ fn apply_cli_command(json: &str, argv: &[String]) -> Result<(String, Option<Stri
         Some(_) => {
             return Err(ParseError::StateAware(MxcError::malformed_request(
                 "CLI command override is only supported for state-aware exec requests",
-            )))
+            )));
         }
     };
 
@@ -1294,6 +1294,8 @@ fn make_seatbelt_config(sb: wire::Seatbelt) -> SeatbeltConfig {
         },
     );
     SeatbeltConfig {
+        allow_unix_sockets: true,
+        allowed_unix_socket_paths: Vec::new(),
         profile_override,
         gui_access: gui_access.unwrap_or(false),
         nested_pty: nested_pty.unwrap_or(true),
@@ -1702,6 +1704,7 @@ fn normalize_common_request_ir(
     }
 
     Ok(ExecutionRequest {
+        bubblewrap_executable: None,
         source_contract: Some(source_contract),
         requested_sandbox_kind: Some(requested_sandbox_kind(cfg.containment.as_ref())),
         container_id,
