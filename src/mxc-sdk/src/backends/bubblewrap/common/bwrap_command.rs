@@ -2074,11 +2074,18 @@ mod tests {
         let addr = ProxyAddress::new("127.0.0.1".into(), 7777);
         let args = build_args(&r, Some(&addr));
 
-        assert!(
-            !args.iter().any(|a| a == "NO_PROXY" || a == "no_proxy"),
-            "proxy mode must not emit NO_PROXY/no_proxy --setenv pairs: {:?}",
-            args,
-        );
+        for key in ["NO_PROXY", "no_proxy"] {
+            let values = args
+                .windows(3)
+                .filter(|entry| entry[0] == "--setenv" && entry[1] == key)
+                .map(|entry| entry[2].as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                values,
+                [""],
+                "proxy bypass must be explicitly empty: {args:?}"
+            );
+        }
     }
 
     #[test]
@@ -2092,6 +2099,8 @@ mod tests {
             "FTP_PROXY=http://attacker.example:9999".into(),
             "ftp_proxy=http://attacker.example:9999".into(),
             "NO_PROXY=*".into(),
+            "no_proxy=localhost,127.0.0.1".into(),
+            "No_Proxy=*".into(),
             "PATH=/usr/bin".into(),
         ]);
         let addr = ProxyAddress::new("127.0.0.1".into(), 9000);
@@ -2121,12 +2130,17 @@ mod tests {
             assert_eq!(args[pos + 1], "http://127.0.0.1:9000");
         }
 
-        // Bypass variables remain absent after clearing the caller's
-        // environment.
+        // Exactly one empty value replaces each bypass spelling, including caller values.
         for key in ["NO_PROXY", "no_proxy"] {
-            assert!(
-                !args.iter().any(|arg| arg == key),
-                "proxy mode must not emit caller-controlled {key}: {args:?}"
+            let values = args
+                .windows(3)
+                .filter(|entry| entry[0] == "--setenv" && entry[1] == key)
+                .map(|entry| entry[2].as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                values,
+                [""],
+                "caller-controlled bypass must be replaced: {args:?}"
             );
         }
     }

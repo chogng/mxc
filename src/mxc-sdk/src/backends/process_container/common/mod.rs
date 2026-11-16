@@ -31,6 +31,8 @@ pub mod process_mitigation;
 #[cfg(target_os = "windows")]
 mod secenv;
 #[cfg(target_os = "windows")]
+mod terminal;
+#[cfg(target_os = "windows")]
 pub use native_capture::CaptureSession;
 #[cfg(target_os = "windows")]
 pub use secenv::{
@@ -44,10 +46,10 @@ pub use secenv::{
 pub(crate) fn validate_process_container_stdio(
     stdio: crate::mxc_common::sandbox_process::StdioMode,
 ) -> Result<(), crate::mxc_common::models::ScriptResponse> {
-    if matches!(stdio, crate::mxc_common::sandbox_process::StdioMode::Pty(_)) {
-        return Err(crate::mxc_common::models::ScriptResponse::rejected(
-            "ProcessContainer does not support caller-controlled PTY spawning",
-        ));
+    if let crate::mxc_common::sandbox_process::StdioMode::Pty(size) = stdio {
+        size.validate().map_err(|error| {
+            crate::mxc_common::models::ScriptResponse::rejected(&error.to_string())
+        })?;
     }
     Ok(())
 }
@@ -68,9 +70,9 @@ mod tests {
     use crate::mxc_common::sandbox_process::{PtySize, StdioMode};
 
     #[test]
-    fn process_container_rejects_pty_stdio() {
+    fn process_container_accepts_explicit_pty_stdio() {
         assert!(
-            super::validate_process_container_stdio(StdioMode::Pty(PtySize::default())).is_err()
+            super::validate_process_container_stdio(StdioMode::Pty(PtySize::default())).is_ok()
         );
         assert!(super::validate_process_container_stdio(StdioMode::Pipes).is_ok());
         assert!(super::validate_process_container_stdio(StdioMode::Inherit).is_ok());

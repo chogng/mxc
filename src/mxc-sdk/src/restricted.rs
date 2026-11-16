@@ -19,6 +19,8 @@ pub struct RestrictedLaunchOptions {
     /// Additional Seatbelt deny rules compiled by the embedding application.
     /// The SDK retains ownership of the baseline profile.
     pub seatbelt_denials: String,
+    /// Typed restrictions compiled by the Seatbelt backend; never grants access.
+    pub filesystem_restrictions: Vec<crate::seatbelt_restrictions::FilesystemRestriction>,
 }
 
 /// A validated platform process launch. Windows requires PSEC; no ACL fallback is used.
@@ -63,7 +65,12 @@ pub fn prepare_restricted(
             .map(|path| crate::seatbelt_common::profile_preparation::resolve_policy_path(path))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| Error::new(ErrorCode::UnsupportedContainment, error.to_string()))?;
-        if !options.seatbelt_denials.is_empty() {
+        let seatbelt_denials = format!(
+            "{}{}",
+            options.seatbelt_denials,
+            crate::seatbelt_restrictions::compile(&options.filesystem_restrictions)?
+        );
+        if !seatbelt_denials.is_empty() {
             if seatbelt.profile_override.is_some() {
                 return Err(Error::new(
                     ErrorCode::UnsupportedContainment,
@@ -78,7 +85,7 @@ pub fn prepare_restricted(
                 )?,
             )
             .map_err(|error| Error::new(ErrorCode::UnsupportedContainment, error.to_string()))?;
-            profile.push_str(&options.seatbelt_denials);
+            profile.push_str(&seatbelt_denials);
             request
                 .seatbelt
                 .as_mut()
@@ -87,7 +94,10 @@ pub fn prepare_restricted(
         }
     }
     #[cfg(not(target_os = "macos"))]
-    if !options.unix_socket_paths.is_empty() || !options.seatbelt_denials.is_empty() {
+    if !options.unix_socket_paths.is_empty()
+        || !options.seatbelt_denials.is_empty()
+        || !options.filesystem_restrictions.is_empty()
+    {
         return Err(Error::new(
             ErrorCode::UnsupportedContainment,
             "Seatbelt restrictions require macOS",

@@ -72,6 +72,37 @@ fn exit_cleanup_timeout() -> Duration {
     CLEANUP_TIMEOUT
 }
 
+/// Whether `sandbox_init` resolves in this process, as the exec path needs.
+pub(crate) fn sandbox_init_available() -> bool {
+    // SAFETY: `dlsym` only reads the NUL-terminated symbol name.
+    !unsafe { libc::dlsym(libc::RTLD_SELF, c"sandbox_init".as_ptr()) }.is_null()
+}
+
+#[link(name = "sandbox")]
+extern "C" {
+    fn sandbox_init(
+        profile: *const libc::c_char,
+        flags: u64,
+        errorbuf: *mut *mut libc::c_char,
+    ) -> libc::c_int;
+
+    fn sandbox_free_error(errorbuf: *mut libc::c_char);
+}
+
+/// Default shell used to execute `script_code`. `/bin/sh` is guaranteed
+/// to exist and is on the SIP-protected path so it's always reachable
+/// from inside the sandbox.
+const DEFAULT_SHELL: &str = "/bin/sh";
+
+/// Markers bracketing the generated profile in the log stream, so a reader can
+/// slice it out. The `Seatbelt: ` prefix cannot collide with profile content:
+/// rules start with `(` and profile comments with `;;`.
+pub const PROFILE_LOG_BEGIN: &str = "Seatbelt: --- begin generated profile ---";
+pub const PROFILE_LOG_END: &str = "Seatbelt: --- end generated profile ---";
+
+#[derive(Default)]
+pub struct SeatbeltScriptRunner;
+
 impl SeatbeltScriptRunner {
     pub fn new() -> Self {
         Self

@@ -191,7 +191,7 @@ function Invoke-ProcessContainerStreamingTests {
     }
 
     foreach ($rustCase in 'streaming_processcontainer_bidirectional_stdio', 'dev_json_processcontainer_capture_and_pipes',
-        'inherited_stdio_processcontainer_uses_caller_stdio') {
+        'inherited_stdio_processcontainer_uses_caller_stdio', 'processcontainer_pty_preserves_input_resize_and_exit_output') {
         $run = Invoke-LoggedNative -FilePath $rustTests -LogName "process-container-rust-$rustCase.log" `
             -ArgumentList @('--ignored', '--exact', $rustCase, '--test-threads=1')
         $failure = Get-LibtestFailure -Run $run -RequiredTests $rustCase

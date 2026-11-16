@@ -242,13 +242,17 @@ mod tests {
 
     unsafe extern "system" fn fake_stop(_: HANDLE, _: *const u16) -> HRESULT {
         record("stop");
-        if STOP_FAILURES_REMAINING
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
-                remaining.checked_sub(1)
-            })
-            .is_ok()
-        {
-            return HRESULT(STOP_FAILURE_RESULT.load(Ordering::SeqCst));
+        let mut remaining = STOP_FAILURES_REMAINING.load(Ordering::SeqCst);
+        while remaining != 0 {
+            match STOP_FAILURES_REMAINING.compare_exchange_weak(
+                remaining,
+                remaining - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return HRESULT(STOP_FAILURE_RESULT.load(Ordering::SeqCst)),
+                Err(current) => remaining = current,
+            }
         }
         HRESULT(STOP_RESULT.load(Ordering::SeqCst))
     }

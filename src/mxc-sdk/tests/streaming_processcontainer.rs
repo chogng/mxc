@@ -108,6 +108,70 @@ fn streaming_processcontainer_bidirectional_stdio() {
 }
 
 #[test]
+#[ignore = "requires a PSEC-capable Windows host"]
+fn processcontainer_pty_preserves_input_resize_and_exit_output() {
+    use mxc_sdk::v1::{spawn_with_pty, MxcPtySize, SpawnWithPtyOptions};
+    use std::io::{Read, Write};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let request = ContainerRequest {
+        containment: Containment::ProcessContainer(ProcessContainerConfig::default()),
+        timeout_ms: Some(30_000),
+        ..ContainerRequest::new("cmd.exe /q /d")
+    };
+    let terminal = spawn_with_pty(request, SpawnWithPtyOptions::default()).expect("PSEC terminal");
+    let mut reader = terminal.try_clone_reader().expect("terminal output");
+    let closer = terminal.stdout_closer().expect("interruptible output");
+    let (send, receive) = mpsc::channel();
+    let reading = std::thread::spawn(move || {
+        let mut output = String::new();
+        let result = reader.read_to_string(&mut output).map(|_| output);
+        let _ = send.send(result);
+    });
+    let size = MxcPtySize {
+        rows: 40,
+        cols: 120,
+        ..Default::default()
+    };
+    terminal.resize(size).expect("resize terminal");
+    assert_eq!(terminal.size().expect("terminal size"), size);
+    let mut writer = terminal.take_writer().expect("terminal input");
+    writer
+        .write_all(b"set MXC_PTY_MARK=OK\r\necho PSEC_PTY_%MXC_PTY_MARK%\r\nexit /b 13\r\n")
+        .expect("interactive input");
+    drop(writer);
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let exit_code = loop {
+        if let Some(code) = terminal.try_wait().expect("poll terminal") {
+            break code;
+        }
+        if Instant::now() >= deadline {
+            terminal.kill().expect("stop timed-out terminal");
+            closer.close();
+            reading.join().expect("output reader");
+            panic!("PSEC terminal did not execute its input before the deadline");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(exit_code, 13);
+    assert_eq!(
+        terminal.wait().expect("terminal cleanup"),
+        WaitResult::Exited(13)
+    );
+    let output = receive.recv_timeout(Duration::from_secs(5));
+    if output.is_err() {
+        closer.close();
+    }
+    reading.join().expect("output reader");
+    assert!(output
+        .expect("output EOF after cleanup")
+        .expect("terminal read")
+        .contains("PSEC_PTY_OK"));
+}
+
+#[test]
 #[ignore = "requires a ProcessContainer proxy host and MXC_TEST_PROXY_* fixture variables"]
 fn processcontainer_unpackaged_proxy_reaches_origin() {
     use mxc_sdk::v1::policy::{

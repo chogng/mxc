@@ -511,7 +511,7 @@ impl SendOwnedHandle {
         HANDLE(self.0 as *mut core::ffi::c_void)
     }
 
-    fn try_clone_owned_handle(&self) -> std::io::Result<StdOwnedHandle> {
+    pub(crate) fn try_clone_owned_handle(&self) -> std::io::Result<StdOwnedHandle> {
         // SAFETY: this wrapper owns a valid process-wide handle for the
         // duration of the borrow; `try_clone_to_owned` duplicates it.
         let borrowed = unsafe { BorrowedHandle::borrow_raw(self.get().0) };

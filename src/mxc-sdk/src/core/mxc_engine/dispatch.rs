@@ -131,6 +131,9 @@ pub fn spawn_pty_runner(
     }
     crate::mxc_engine::run::log_policy_hash(request, logger);
     match &request.containment {
+        ContainmentBackend::ProcessContainer => {
+            spawn_process_container_with_stdio(request, logger, StdioMode::Pty(size))
+        }
         ContainmentBackend::IsolationSession => spawn_isolation_session_pty(request, logger, size),
         ContainmentBackend::Bubblewrap => {
             spawn_bubblewrap_with_stdio(request, logger, StdioMode::Pty(size))

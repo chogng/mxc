@@ -88,17 +88,24 @@ mutation; missing policy capabilities are reported before execution, and launch
 failures never retry a different backend. Other container types are rejected.
 
 The returned `RestrictedLaunch` exposes `spawn`, `spawn_with_pty`, and
-`spawn_inherited`. These return the ordinary SDK process handles. The inherited
-variant supports an application-owned Windows ConPTY helper; ProcessContainer
-still cannot allocate a terminal itself. `MxcPtyProcess::interrupt` signals the
-current foreground terminal job rather than the initial shell's process group.
+`spawn_inherited`. These return the ordinary SDK process handles. ProcessContainer
+allocates ConPTY directly; inherited mode uses the caller's existing streams.
+On Unix, `MxcPtyProcess::interrupt` signals the current foreground terminal job.
+On Windows it sends console Ctrl-C input.
 
 Runtime options carry a trusted Bubblewrap executable, private Unix socket
-paths, and application-compiled Seatbelt deny rules. They are not deserialized
+paths, typed filesystem restrictions, and additional Seatbelt deny rules. They are not deserialized
 from workload configuration. The SDK owns baseline profile generation and
 resource cleanup; the caller owns permission decisions, path identity checks,
 execution budgets, and output draining. Additional denials cannot extend a
 profile override.
+
+Typed Seatbelt restrictions preserve relative glob semantics, protect ancestor
+moves, and reject existing symbolic or multiply linked denied matches. These
+Rust host controls do not add fields to released request JSON or change the
+Node/.NET contracts. Explicit Windows account integrations use
+`v1::filesystem_acl` for scoped ACL journals and delegation checks. See the
+[host API reference](../../docs/api-reference/rust/v1/api.md#restricted-rust-host-launches).
 
 ## Lifecycle API
 
@@ -171,10 +178,10 @@ operation options and return no execution output.
 | Terminal process outcome | `v1::WaitResult` |
 
 `v1::spawn_with_pty` creates a container with a caller-controlled terminal.
-Create-and-run PTY support is available for IsolationSession on Windows, Bubblewrap
+Create-and-run PTY support is available for ProcessContainer and IsolationSession on Windows, Bubblewrap
 and LXC on Linux, and Seatbelt direct execution on macOS. LXC requires root.
 Seatbelt rejects PTY mode with `guiAccess`.
-`wait()` requests canonical-mode terminal EOF for untaken input; raw-mode
+On Unix, `wait()` requests canonical-mode terminal EOF for untaken input; raw-mode
 applications must use their own completion protocol. Untaken merged output is
 drained and discarded without waiting indefinitely for descendants that keep
 the terminal open. Ordinary `spawn` continues to use separate pipes.

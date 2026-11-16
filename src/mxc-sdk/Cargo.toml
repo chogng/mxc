@@ -89,7 +89,11 @@ zip = { version = "9", default-features = false, features = ["deflate"], optiona
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.4", features = ["process"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+globset = "0.4.19"
+
 [dev-dependencies]
+globset = "0.4.19"
 filetime = "0.2"
 libloading = "0.8"
 quick-xml.workspace = true

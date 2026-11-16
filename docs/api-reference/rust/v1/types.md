@@ -6,6 +6,35 @@ Public entrypoint: `mxc_sdk::v1`. [Operations](api.md) | [Overview](README.md)
 
 Declarations include public fields, variants, constructors, and members. Inherited SDK members remain defined on their base type; implementation-only helpers and external framework APIs are not expanded.
 
+## Rust host controls
+
+These compatibility types belong to the Rust host API and are not request JSON.
+See [restricted launches](api.md#restricted-rust-host-launches) for backend limits
+and ownership.
+
+```rust
+#[derive(Debug, Default)]
+pub struct RestrictedLaunchOptions {
+    pub bubblewrap_executable: Option<std::path::PathBuf>,
+    pub unix_socket_paths: Vec<String>,
+    pub seatbelt_denials: String,
+    pub filesystem_restrictions: Vec<FilesystemRestriction>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum FilesystemRestrictionAccess { ReadOnly, Denied }
+
+#[derive(Debug, Clone)]
+pub enum FilesystemRestriction {
+    Subtree { path: String, access: FilesystemRestrictionAccess },
+    Pattern { root: String, pattern: String, access: FilesystemRestrictionAccess },
+}
+```
+
+Subtree paths and pattern roots must be absolute Unicode paths without NUL.
+Patterns use relative glob syntax without parent traversal. Both forms append
+denials to the SDK's baseline Seatbelt profile; they cannot introduce grants.
+
 ## `mxc_sdk::v1::AvailableBackend`
 
 One host-available backend, plus its effective isolation tier (if any).

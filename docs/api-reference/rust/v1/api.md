@@ -22,7 +22,7 @@ Attached execution in an existing container is not exposed by the V1 SDK.
 
 Creation takes `ContainerRequest` and operation options. Existing-container
 execution takes the `ContainerId` returned by provision, `ExecutionRequest`,
-and operation options. Create-and-run PTY support covers IsolationSession, Bubblewrap,
+and operation options. Create-and-run PTY support covers ProcessContainer, IsolationSession, Bubblewrap,
 LXC, and Seatbelt direct execution. Existing-container PTY support remains
 IsolationSession-only. Seatbelt PTY rejects `guiAccess`. A PTY gives the
 caller explicit input, output, resize, and process ownership instead of
@@ -39,6 +39,44 @@ stderr already are, such as a console, pseudo-console, or pipes the caller set
 up. MXC allocates no pipes or PTY, so the caller keeps ownership of its
 terminal handling. Inherit is supported by ProcessContainer, Bubblewrap, and
 Seatbelt.
+
+## Restricted Rust host launches
+
+These compatibility APIs are Rust embedding controls; they do not change the
+released request JSON or the Node/.NET contracts. They accept the host platform's
+process backend only. Windows requires PSEC without account or ACL fallback.
+Missing capabilities are rejected before execution. A launch failure never
+retries another backend.
+
+```rust
+pub fn prepare_restricted(
+    request: ContainerRequest,
+    options: RestrictedLaunchOptions,
+) -> Result<RestrictedLaunch, Error>;
+
+impl RestrictedLaunch {
+    pub fn spawn(self) -> Result<MxcProcess, Error>;
+    pub fn spawn_with_pty(self, size: MxcPtySize) -> Result<MxcPtyProcess, Error>;
+    pub fn spawn_inherited(self) -> Result<MxcProcess, Error>;
+}
+```
+
+The caller owns permission decisions, path identity checks, execution budgets,
+and concurrent output draining. ProcessContainer PTY uses the same PSEC launch
+and pre-resume Job assignment as pipes. Closing its process terminates descendants
+before releasing the security environment; console closure runs separately so
+output can drain.
+
+`RestrictedLaunchOptions` accepts a trusted Bubblewrap path and Seatbelt-only
+socket directories and filesystem denials. Typed restrictions cannot grant
+access. The SDK compiles relative globs, protects ancestor moves, and rejects
+existing symbolic or multiply linked denied matches. Additional rules cannot
+extend a caller-supplied profile override. Non-macOS hosts reject Seatbelt options.
+
+Explicit Windows account integrations use `v1::filesystem_acl` for delegation
+checks and scoped ACL journals. These operations may change host ACLs only when
+the embedding application has separately authorized account-based isolation;
+`prepare_restricted` does not use them.
 
 ## Discovery and validation
 
