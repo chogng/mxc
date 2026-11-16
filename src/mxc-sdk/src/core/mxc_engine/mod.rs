@@ -201,7 +201,7 @@ fn spawn_execution_request_with_logger(
     })
 }
 
-pub(crate) fn spawn_execution_request_with_logger_and(
+fn spawn_execution_request_with_logger_and(
     request: &ExecutionRequest,
     logger: Logger,
     spawn: impl FnOnce(&ExecutionRequest, &mut Logger) -> Result<Box<dyn SandboxProcess>, MxcError>,

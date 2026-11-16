@@ -3,11 +3,7 @@
 
 //! Prepared launches that prohibit host ACL mutation and backend degradation.
 
-use crate::mxc_common::logger::{Logger, Mode};
-use crate::mxc_common::models::{
-    ContainmentBackend, ExecutionRequest, FailurePhase, ScriptResponse,
-};
-use crate::mxc_common::sandbox_process::{SandboxBackend, SandboxProcess, StdioMode};
+use crate::mxc_common::models::{ContainmentBackend, ExecutionRequest};
 use crate::policy::ContainerRequest;
 use crate::sandbox::{MxcProcess, MxcPtyProcess, MxcPtySize};
 use crate::{Error, ErrorCode};
@@ -103,68 +99,19 @@ pub fn prepare_restricted(
 impl RestrictedLaunch {
     /// Launch with separate pipes. The caller owns output draining and execution budgets.
     pub fn spawn(self) -> Result<MxcProcess, Error> {
-        self.spawn_inner(StdioMode::Pipes).map(MxcProcess::new)
+        crate::mxc_engine::spawn_execution_request(&self.request, true).map(MxcProcess::new)
     }
 
     /// Launch attached to a caller-controlled terminal.
     pub fn spawn_with_pty(self, size: MxcPtySize) -> Result<MxcPtyProcess, Error> {
         size.validate()?;
-        self.spawn_inner(StdioMode::Pty(size.into()))
-            .and_then(MxcPtyProcess::new)
+        crate::mxc_engine::spawn_with_pty(&self.request, size.into()).and_then(MxcPtyProcess::new)
     }
 
     /// Inherit the embedding helper's standard streams and console.
     pub fn spawn_inherited(self) -> Result<MxcProcess, Error> {
-        self.spawn_inner(StdioMode::Inherit).map(MxcProcess::new)
+        crate::mxc_engine::spawn_with_inherited_stdio(&self.request).map(MxcProcess::new)
     }
-
-    fn spawn_inner(self, stdio: StdioMode) -> Result<Box<dyn SandboxProcess>, Error> {
-        crate::mxc_engine::spawn_execution_request_with_logger_and(
-            &self.request,
-            Logger::new(Mode::Buffer),
-            |request, logger| {
-                #[cfg(target_os = "windows")]
-                let mut backend = crate::process_container_common::base_container_runner::BaseContainerRunner::new();
-                #[cfg(target_os = "linux")]
-                let mut backend = crate::bwrap_common::bwrap_runner::BubblewrapScriptRunner::new();
-                #[cfg(target_os = "macos")]
-                let mut backend =
-                    crate::seatbelt_common::seatbelt_runner::SeatbeltScriptRunner::new();
-                #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-                return backend.spawn(request, logger, stdio).map_err(spawn_error);
-                #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
-                Err(
-                    crate::mxc_common::mxc_error::MxcError::unsupported_containment(
-                        "unsupported platform",
-                    ),
-                )
-            },
-        )
-    }
-}
-
-fn spawn_error(response: ScriptResponse) -> crate::mxc_common::mxc_error::MxcError {
-    let code = match response.failure_phase {
-        FailurePhase::BackendUnavailable => ErrorCode::BackendUnavailable,
-        FailurePhase::Rejected => ErrorCode::PolicyValidation,
-        _ => ErrorCode::BackendError,
-    };
-    let mut message = response.error_message;
-    if !response.extended_error.is_empty() {
-        message.push_str(&format!(" ({})", response.extended_error));
-    }
-    crate::mxc_common::mxc_error::MxcError::new(
-        match code {
-            ErrorCode::BackendUnavailable => {
-                crate::mxc_common::mxc_error::MxcErrorCode::BackendUnavailable
-            }
-            ErrorCode::PolicyValidation => {
-                crate::mxc_common::mxc_error::MxcErrorCode::PolicyValidation
-            }
-            _ => crate::mxc_common::mxc_error::MxcErrorCode::BackendError,
-        },
-        message,
-    )
 }
 
 #[cfg(all(test, not(target_os = "windows")))]
