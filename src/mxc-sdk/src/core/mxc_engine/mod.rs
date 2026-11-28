@@ -294,6 +294,9 @@ fn invoke_execution_request(
     }
 }
 
+#[cfg(windows)]
+pub(crate) mod psec_pty;
+
 /// Spawn a sandbox attached to an MXC-owned pseudo-terminal.
 pub fn spawn_with_pty(
     request: &ExecutionRequest,
@@ -303,6 +306,21 @@ pub fn spawn_with_pty(
         request,
         Logger::new(Mode::Buffer),
         |request, logger| dispatch::spawn_pty_runner(request, logger, size),
+    )
+}
+
+#[cfg(windows)]
+pub(crate) fn spawn_with_psec_pty_executor(
+    request: &ExecutionRequest,
+    size: crate::mxc_common::sandbox_process::PtySize,
+    executor: &std::path::Path,
+) -> Result<Box<dyn SandboxProcess>, Error> {
+    spawn_execution_request_with_logger_and(
+        request,
+        Logger::new(Mode::Buffer),
+        |request, logger| {
+            dispatch::spawn_pty_runner_with_executor(request, logger, size, Some(executor))
+        },
     )
 }
 

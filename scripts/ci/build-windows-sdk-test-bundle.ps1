@@ -106,6 +106,7 @@ if (-not $WxcExecPath) {
 $testArtifacts = Invoke-CargoBuild (@('test') + $sdkPackage + @(
     '--test', 'isolation_session', '--test', 'sdk_helpers',
     '--test', 'streaming_processcontainer', '--no-run'))
+$psecPty = Get-CargoExecutable $testArtifacts 'wxc-psec-pty'
 $probeArtifacts = Invoke-CargoBuild (@('build') + $sdkPackage + @('--example', 'sta_probe'))
 $nativeFeatures = 'isolation_session,wslc'
 if ($Architecture -eq 'x64') { $nativeFeatures += ',mxc-sdk/microvm' }
@@ -176,7 +177,7 @@ Copy-Item -LiteralPath (Get-CargoExecutable $probeArtifacts 'sta_probe') -Destin
 
 # The Rust SDK starts the WSLC daemon from beside the running test binary, and
 # both load wslcsdk.dll from there.
-Copy-Item -LiteralPath $wslcDaemon, $wslcSdk -Destination $inproc
+Copy-Item -LiteralPath $wslcDaemon, $wslcSdk, $psecPty -Destination $inproc
 
 $nodeExe = (Get-Command node -CommandType Application | Select-Object -First 1).Source
 Copy-Item -LiteralPath $nodeExe, (Join-Path (Split-Path -Parent $nodeExe) 'LICENSE') -Destination (New-Directory (Join-Path $OutputDirectory 'node'))
@@ -242,6 +243,7 @@ $required = @(
     'inproc\mxc-sdk-isolation-session-tests.exe',
     'inproc\mxc-sdk-helpers-tests.exe',
     'inproc\mxc-sdk-process-container-streaming-tests.exe',
+    'inproc\wxc-psec-pty.exe',
     'inproc\mxc-sdk-wslc-streaming-tests.exe',
     'inproc\wxc-wslc-daemon.exe',
     'inproc\wslcsdk.dll',
@@ -315,7 +317,8 @@ Assert-Discovery 'SDK helper tests' '(?m)^[1-9][0-9]* tests, 0 benchmarks\r?$' {
     & (Join-Path $inproc 'mxc-sdk-helpers-tests.exe') --list
 }
 foreach ($test in 'streaming_processcontainer_bidirectional_stdio', 'dev_json_processcontainer_capture_and_pipes',
-    'inherited_stdio_processcontainer_uses_caller_stdio', 'processcontainer_pty_preserves_input_resize_and_exit_output') {
+    'inherited_stdio_processcontainer_uses_caller_stdio', 'processcontainer_pty_streams_console_and_preserves_policy',
+    'processcontainer_pty_reports_timeout_and_kill') {
     Assert-Discovery "ProcessContainer $test" "(?m)^${test}: test\r?$" {
         & (Join-Path $inproc 'mxc-sdk-process-container-streaming-tests.exe') --list --ignored --exact $test
     }

@@ -22,8 +22,8 @@ Attached execution in an existing container is not exposed by the V1 SDK.
 
 Creation takes `ContainerRequest` and operation options. Existing-container
 execution takes the `ContainerId` returned by provision, `ExecutionRequest`,
-and operation options. Create-and-run PTY support covers ProcessContainer, IsolationSession, Bubblewrap,
-LXC, and Seatbelt direct execution. Existing-container PTY support remains
+and operation options. Create-and-run PTY support covers ProcessContainer, IsolationSession,
+Bubblewrap, LXC, and Seatbelt direct execution. Existing-container PTY support remains
 IsolationSession-only. Seatbelt PTY rejects `guiAccess`. A PTY gives the
 caller explicit input, output, resize, and process ownership instead of
 attaching the workload to the host process's global console streams.
@@ -58,14 +58,18 @@ impl RestrictedLaunch {
     pub fn spawn(self) -> Result<MxcProcess, Error>;
     pub fn spawn_with_pty(self, size: MxcPtySize) -> Result<MxcPtyProcess, Error>;
     pub fn spawn_inherited(self) -> Result<MxcProcess, Error>;
+    #[cfg(windows)]
+    pub fn with_psec_pty_executor(self, executor: std::path::PathBuf) -> Self;
 }
 ```
 
 The caller owns permission decisions, path identity checks, execution budgets,
-and concurrent output draining. ProcessContainer PTY uses the same PSEC launch
-and pre-resume Job assignment as pipes. Closing its process terminates descendants
-before releasing the security environment; console closure runs separately so
-output can drain.
+and concurrent output draining. On Windows, `spawn_with_pty` uses the matching
+`wxc-psec-pty.exe` beside the application. An embedding host can pass a trusted
+absolute executable path to `with_psec_pty_executor` before calling
+`spawn_with_pty` and route the
+`v1::PSEC_PTY_EXECUTOR_ARGUMENT` role to `v1::run_psec_pty_executor`. MXC owns
+the ConPTY, PSEC policy and process job until the workload exits or is canceled.
 
 `RestrictedLaunchOptions` accepts a trusted Bubblewrap path and Seatbelt-only
 socket directories and filesystem denials. Typed restrictions cannot grant
@@ -311,6 +315,9 @@ options: SpawnInContainerOptions,
 ## `mxc_sdk::v1::spawn_with_pty`
 
 Spawn a [ContainerRequest] attached to a caller-controlled PTY.
+
+Windows ProcessContainer requires native PSEC and the matching
+`wxc-psec-pty.exe` beside the calling application.
 
 ```rust
 pub fn spawn_with_pty(

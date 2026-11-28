@@ -26,6 +26,8 @@ pub struct RestrictedLaunchOptions {
 /// A validated platform process launch. Windows requires PSEC; no ACL fallback is used.
 pub struct RestrictedLaunch {
     request: ExecutionRequest,
+    #[cfg(windows)]
+    psec_pty_executor: Option<PathBuf>,
 }
 
 /// Prepare a platform process without launching the workload or changing host ACLs.
@@ -103,7 +105,11 @@ pub fn prepare_restricted(
             "Seatbelt restrictions require macOS",
         ));
     }
-    Ok(RestrictedLaunch { request })
+    Ok(RestrictedLaunch {
+        request,
+        #[cfg(windows)]
+        psec_pty_executor: None,
+    })
 }
 
 impl RestrictedLaunch {
@@ -112,10 +118,28 @@ impl RestrictedLaunch {
         crate::mxc_engine::spawn_execution_request(&self.request, true).map(MxcProcess::new)
     }
 
-    /// Launch attached to a caller-controlled terminal.
+    /// Launch attached to a caller-controlled terminal. On Windows, install
+    /// the SDK's matching `wxc-psec-pty.exe` beside the application.
     pub fn spawn_with_pty(self, size: MxcPtySize) -> Result<MxcPtyProcess, Error> {
         size.validate()?;
+        #[cfg(windows)]
+        if let Some(executor) = &self.psec_pty_executor {
+            return crate::mxc_engine::spawn_with_psec_pty_executor(
+                &self.request,
+                size.into(),
+                executor,
+            )
+            .and_then(MxcPtyProcess::new);
+        }
         crate::mxc_engine::spawn_with_pty(&self.request, size.into()).and_then(MxcPtyProcess::new)
+    }
+
+    /// Select an application-owned executable that dispatches the SDK role
+    /// before running any product code. The path must be absolute and trusted.
+    #[cfg(windows)]
+    pub fn with_psec_pty_executor(mut self, executor: PathBuf) -> Self {
+        self.psec_pty_executor = Some(executor);
+        self
     }
 
     /// Inherit the embedding helper's standard streams and console.

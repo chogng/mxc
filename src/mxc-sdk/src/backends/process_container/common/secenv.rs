@@ -187,22 +187,11 @@ pub struct SecurityEnvironmentStartupInfo {
 impl SecurityEnvironmentStartupInfo {
     /// Add `environment` to an extended copy of `startup_info`.
     pub fn new(
-        startup_info: STARTUPINFOW,
-        environment: HANDLE,
-        inherited_handles: &[HANDLE],
-    ) -> Result<Self, LearningModeError> {
-        Self::with_terminal(startup_info, environment, inherited_handles, None)
-    }
-
-    /// Borrows the console until process creation; its owner must outlive this list.
-    pub(crate) fn with_terminal(
         mut startup_info: STARTUPINFOW,
         environment: HANDLE,
         inherited_handles: &[HANDLE],
-        terminal: Option<windows::Win32::System::Console::HPCON>,
     ) -> Result<Self, LearningModeError> {
-        let attribute_count =
-            1 + u32::from(!inherited_handles.is_empty()) + u32::from(terminal.is_some());
+        let attribute_count = 1 + u32::from(!inherited_handles.is_empty());
         let mut byte_count = 0usize;
         // SAFETY: the documented sizing call uses a null list and writes only
         // the required byte count.
@@ -236,30 +225,6 @@ impl SecurityEnvironmentStartupInfo {
             code: last_error(),
         })?;
 
-        if let Some(terminal) = terminal {
-            // PSEUDOCONSOLE takes the console value, not a pointer to that value.
-            // SAFETY: list is initialized and the caller retains the console.
-            if unsafe {
-                UpdateProcThreadAttribute(
-                    attribute_list,
-                    0,
-                    windows::Win32::System::Threading::PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
-                    Some(terminal.0 as *const c_void),
-                    std::mem::size_of_val(&terminal),
-                    None,
-                    None,
-                )
-            }
-            .is_err()
-            {
-                let code = last_error();
-                unsafe { DeleteProcThreadAttributeList(attribute_list) };
-                return Err(LearningModeError::ApiCall {
-                    function: "UpdateProcThreadAttribute(PSEUDOCONSOLE)",
-                    code,
-                });
-            }
-        }
         let environment_value = Box::new(environment);
         // SAFETY: the attribute list is initialized, and the boxed HANDLE has
         // a stable address that outlives every use of the list.

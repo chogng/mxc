@@ -32,6 +32,11 @@ name = "wxc-windows-sandbox-guest"
 path = "src/bin/windows_sandbox_guest/portable_main.rs"
 
 [[bin]]
+name = "wxc-psec-pty"
+path = "src/bin/psec_pty.rs"
+test = false
+
+[[bin]]
 name = "wxc-wslc-daemon"
 path = "src/bin/wslc_daemon/main.rs"
 required-features = ["wslc"]

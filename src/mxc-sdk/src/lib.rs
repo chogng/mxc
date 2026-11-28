@@ -371,6 +371,9 @@ pub mod v1 {
     }
 
     /// Spawn a [`ContainerRequest`] attached to a caller-controlled PTY.
+    ///
+    /// On Windows, ProcessContainer requires native PSEC and the SDK's
+    /// matching `wxc-psec-pty.exe` beside the application.
     pub fn spawn_with_pty(
         request: ContainerRequest,
         options: SpawnWithPtyOptions,
@@ -379,6 +382,19 @@ pub mod v1 {
         let prepared = crate::policy::prepare_creation_request(&request, options.telemetry)?;
         crate::mxc_engine::spawn_with_pty(&prepared.inner, options.size.into())
             .and_then(MxcPtyProcess::new)
+    }
+
+    /// Role handled by hosts that embed the SDK's Windows PSEC PTY executor.
+    #[cfg(windows)]
+    pub const PSEC_PTY_EXECUTOR_ARGUMENT: &str = crate::mxc_engine::psec_pty::HELPER_ARGUMENT;
+
+    /// Run the SDK's Windows PSEC PTY executor. Pass the role argument
+    /// followed by its arguments, excluding the executable name.
+    #[cfg(windows)]
+    pub fn run_psec_pty_executor(
+        args: impl IntoIterator<Item = std::ffi::OsString>,
+    ) -> std::io::Result<()> {
+        crate::mxc_engine::psec_pty::run_helper(args)
     }
 
     /// Spawn a [`ContainerRequest`] with stdio and other controls chosen in [`SpawnExtendedOptions`].

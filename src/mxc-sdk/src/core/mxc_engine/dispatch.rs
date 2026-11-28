@@ -122,6 +122,15 @@ pub fn spawn_pty_runner(
     logger: &mut Logger,
     size: PtySize,
 ) -> Result<Box<dyn SandboxProcess>, MxcError> {
+    spawn_pty_runner_with_executor(request, logger, size, None)
+}
+
+pub(super) fn spawn_pty_runner_with_executor(
+    request: &ExecutionRequest,
+    logger: &mut Logger,
+    size: PtySize,
+    _executor: Option<&std::path::Path>,
+) -> Result<Box<dyn SandboxProcess>, MxcError> {
     size.validate()?;
     ensure_host_supported()?;
     if request.dry_run {
@@ -131,9 +140,8 @@ pub fn spawn_pty_runner(
     }
     crate::mxc_engine::run::log_policy_hash(request, logger);
     match &request.containment {
-        ContainmentBackend::ProcessContainer => {
-            spawn_process_container_with_stdio(request, logger, StdioMode::Pty(size))
-        }
+        #[cfg(windows)]
+        ContainmentBackend::ProcessContainer => super::psec_pty::spawn(request, size, _executor),
         ContainmentBackend::IsolationSession => spawn_isolation_session_pty(request, logger, size),
         ContainmentBackend::Bubblewrap => {
             spawn_bubblewrap_with_stdio(request, logger, StdioMode::Pty(size))
@@ -340,7 +348,7 @@ fn spawn_process_container(
 }
 
 #[cfg(target_os = "windows")]
-fn spawn_process_container_with_stdio(
+pub(super) fn spawn_process_container_with_stdio(
     request: &ExecutionRequest,
     logger: &mut Logger,
     stdio: StdioMode,

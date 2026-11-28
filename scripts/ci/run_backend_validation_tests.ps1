@@ -186,12 +186,13 @@ function Invoke-ProcessContainerStreamingTests {
     $dotnetTests = Join-Path $bundle 'dotnet\Microsoft.Mxc.Sdk.Tests.exe'
     $node = Join-Path $bundle 'node\node.exe'
     $nodeSuiteRoot = Join-Path $bundle 'sdk-integration'
-    foreach ($file in $rustTests, $dotnetTests, $node, (Join-Path $nodeSuiteRoot 'dist\windows-process-container.test.js'), (Join-Path $nodeSuiteRoot 'dist\dev.test.js')) {
+    foreach ($file in $rustTests, $dotnetTests, $node, (Join-Path $bundle 'inproc\wxc-psec-pty.exe'), (Join-Path $nodeSuiteRoot 'dist\windows-process-container.test.js'), (Join-Path $nodeSuiteRoot 'dist\dev.test.js')) {
         Assert-File -Path $file
     }
 
     foreach ($rustCase in 'streaming_processcontainer_bidirectional_stdio', 'dev_json_processcontainer_capture_and_pipes',
-        'inherited_stdio_processcontainer_uses_caller_stdio', 'processcontainer_pty_preserves_input_resize_and_exit_output') {
+        'inherited_stdio_processcontainer_uses_caller_stdio', 'processcontainer_pty_streams_console_and_preserves_policy',
+        'processcontainer_pty_reports_timeout_and_kill') {
         $run = Invoke-LoggedNative -FilePath $rustTests -LogName "process-container-rust-$rustCase.log" `
             -ArgumentList @('--ignored', '--exact', $rustCase, '--test-threads=1')
         $failure = Get-LibtestFailure -Run $run -RequiredTests $rustCase

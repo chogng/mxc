@@ -231,6 +231,10 @@ pub struct UiJobObject {
 }
 
 impl UiJobObject {
+    pub(crate) fn as_handle(&self) -> HANDLE {
+        self.handle
+    }
+
     /// Creates an unnamed Job Object owned by the current process.
     pub fn new() -> Result<Self, WxcError> {
         // SAFETY: CreateJobObjectW with NULL security attributes and NULL name

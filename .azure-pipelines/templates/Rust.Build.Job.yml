@@ -53,6 +53,7 @@ jobs:
             wxc-exec.exe
             wxc-windows-sandbox-daemon.exe
             wxc-windows-sandbox-guest.exe
+            wxc-psec-pty.exe
             wxc-wslc-daemon.exe
             wxc-test-proxy.exe
             mxc-diagnostic-console.exe

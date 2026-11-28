@@ -88,8 +88,8 @@ mutation; missing policy capabilities are reported before execution, and launch
 failures never retry a different backend. Other container types are rejected.
 
 The returned `RestrictedLaunch` exposes `spawn`, `spawn_with_pty`, and
-`spawn_inherited`. These return the ordinary SDK process handles. ProcessContainer
-allocates ConPTY directly; inherited mode uses the caller's existing streams.
+`spawn_inherited`. These return the ordinary SDK process handles. On Windows
+the PTY method uses the SDK's ProcessContainer executor.
 On Unix, `MxcPtyProcess::interrupt` signals the current foreground terminal job.
 On Windows it sends console Ctrl-C input.
 
@@ -178,13 +178,22 @@ operation options and return no execution output.
 | Terminal process outcome | `v1::WaitResult` |
 
 `v1::spawn_with_pty` creates a container with a caller-controlled terminal.
-Create-and-run PTY support is available for ProcessContainer and IsolationSession on Windows, Bubblewrap
-and LXC on Linux, and Seatbelt direct execution on macOS. LXC requires root.
+Create-and-run PTY support is available for ProcessContainer and IsolationSession on Windows,
+Bubblewrap and LXC on Linux, and Seatbelt direct execution on macOS. LXC requires root.
 Seatbelt rejects PTY mode with `guiAccess`.
 On Unix, `wait()` requests canonical-mode terminal EOF for untaken input; raw-mode
 applications must use their own completion protocol. Untaken merged output is
 drained and discarded without waiting indefinitely for descendants that keep
 the terminal open. Ordinary `spawn` continues to use separate pipes.
+
+For Windows ProcessContainer, install `wxc-psec-pty.exe` from the same SDK build
+beside the calling executable. Build the companion with
+`cargo build --release -p mxc-sdk --bin wxc-psec-pty`. The SDK attaches the
+companion to ConPTY and starts the workload under native PSEC with inherited
+console streams. A host embedding the executor can dispatch
+`v1::PSEC_PTY_EXECUTOR_ARGUMENT` to `v1::run_psec_pty_executor` and use
+`RestrictedLaunch::with_psec_pty_executor` with a trusted absolute path before
+calling `spawn_with_pty`.
 
 `v1::spawn_with_extended_options` takes `SpawnExtendedOptions`, which can
 gain fields in V1. Its default `SpawnStdio::Pipes` behaves like `spawn`.
@@ -193,6 +202,8 @@ stdin, stdout, and stderr, such as a console, pseudo-console, or pipes the
 caller already set up; the returned `MxcProcess` has no streams to take, and
 ProcessContainer, Bubblewrap, and Seatbelt support it. The options and the
 enum are `#[non_exhaustive]`: start from `Default::default()` and assign fields.
+For an interactive ProcessContainer workload, attach the executor to a
+console or ConPTY before using inherited stdio.
 
 ```rust,no_run
 use mxc_sdk::v1::{self, SpawnStdio, SpawnExtendedOptions};

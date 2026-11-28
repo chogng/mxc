@@ -107,68 +107,91 @@ fn streaming_processcontainer_bidirectional_stdio() {
     assert_eq!(proc.wait().expect("wait"), WaitResult::Exited(0));
 }
 
+fn psec_pty_request(command: &str) -> ContainerRequest {
+    // The distributed test bundle already puts the executor beside the test.
+    // In a Cargo build the test executable is one directory below the binary.
+    static EXECUTOR: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    EXECUTOR.get_or_init(|| {
+        let exe = std::env::current_exe().unwrap();
+        let companion = exe.with_file_name("wxc-psec-pty.exe");
+        if !companion.is_file() {
+            std::fs::copy(env!("CARGO_BIN_EXE_wxc-psec-pty"), companion)
+                .expect("stage Cargo-built PSEC PTY executor");
+        }
+    });
+    ContainerRequest {
+        containment: Containment::ProcessContainer(ProcessContainerConfig::default()),
+        timeout_ms: Some(10_000),
+        ..ContainerRequest::new(command)
+    }
+}
+
 #[test]
 #[ignore = "requires a PSEC-capable Windows host"]
-fn processcontainer_pty_preserves_input_resize_and_exit_output() {
-    use mxc_sdk::v1::{spawn_with_pty, MxcPtySize, SpawnWithPtyOptions};
+fn processcontainer_pty_streams_console_and_preserves_policy() {
+    use mxc_sdk::v1::{spawn_with_pty, MxcPtySize};
     use std::io::{Read, Write};
-    use std::sync::mpsc;
-    use std::time::{Duration, Instant};
 
-    let request = ContainerRequest {
-        containment: Containment::ProcessContainer(ProcessContainerConfig::default()),
-        timeout_ms: Some(30_000),
-        ..ContainerRequest::new("cmd.exe /q /d")
-    };
-    let terminal = spawn_with_pty(request, SpawnWithPtyOptions::default()).expect("PSEC terminal");
-    let mut reader = terminal.try_clone_reader().expect("terminal output");
-    let closer = terminal.stdout_closer().expect("interruptible output");
-    let (send, receive) = mpsc::channel();
-    let reading = std::thread::spawn(move || {
-        let mut output = String::new();
-        let result = reader.read_to_string(&mut output).map(|_| output);
-        let _ = send.send(result);
+    let dir = tempfile::tempdir().unwrap();
+    let blocked = dir.path().join("blocked.txt");
+    std::fs::write(&blocked, "DENIED_FILE_CONTENT").unwrap();
+    let command = format!(
+        "cmd.exe /d /v:on /c \"type \"{}\" 2>nul & echo PTY_READY & set /p L= & echo PTY_OUT:!L! & echo PTY_ERR 1>&2 & exit /b 13\"",
+        blocked.display()
+    );
+    let mut request = psec_pty_request(&command);
+    request.filesystem = Some(FilesystemPolicy {
+        readwrite_paths: vec![],
+        readonly_paths: vec![dir.path().to_string_lossy().into_owned()],
+        denied_paths: vec![blocked.to_string_lossy().into_owned()],
+        clear_policy_on_exit: None,
     });
+    // The request travels through an IPC pipe and can exceed the Windows
+    // command-line limit without appearing in the executor command line.
+    request.inherit_default_environment = Some(true);
+    request.environment = Some(vec![
+        ("MXC_TEST_LONG_A".into(), "窗".repeat(17_000)),
+        ("MXC_TEST_LONG_B".into(), "口".repeat(17_000)),
+    ]);
+    let process = spawn_with_pty(request, Default::default()).expect("spawn ProcessContainer PTY");
+    assert_ne!(process.id(), 0);
+    assert_eq!(process.try_wait().unwrap(), None);
     let size = MxcPtySize {
-        rows: 40,
-        cols: 120,
+        rows: 33,
+        cols: 105,
         ..Default::default()
     };
-    terminal.resize(size).expect("resize terminal");
-    assert_eq!(terminal.size().expect("terminal size"), size);
-    let mut writer = terminal.take_writer().expect("terminal input");
-    writer
-        .write_all(b"set MXC_PTY_MARK=OK\r\necho PSEC_PTY_%MXC_PTY_MARK%\r\nexit /b 13\r\n")
-        .expect("interactive input");
-    drop(writer);
+    process.resize(size).expect("resize ConPTY");
+    assert_eq!(process.size().unwrap(), size);
+    let mut input = process.take_writer().unwrap();
+    input.write_all(b"psec-input\r").unwrap();
+    let mut reader = process.try_clone_reader().unwrap();
+    let mut output = Vec::new();
+    reader
+        .read_to_end(&mut output)
+        .expect("read to ConPTY EOF before wait");
+    let output = String::from_utf8_lossy(&output);
+    assert!(output.contains("PTY_READY"), "{output:?}");
+    assert!(output.contains("PTY_OUT:psec-input"), "{output:?}");
+    assert!(output.contains("PTY_ERR"), "{output:?}");
+    assert!(!output.contains("DENIED_FILE_CONTENT"), "{output:?}");
+    assert_eq!(process.wait().unwrap(), WaitResult::Exited(13));
+}
 
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let exit_code = loop {
-        if let Some(code) = terminal.try_wait().expect("poll terminal") {
-            break code;
-        }
-        if Instant::now() >= deadline {
-            terminal.kill().expect("stop timed-out terminal");
-            closer.close();
-            reading.join().expect("output reader");
-            panic!("PSEC terminal did not execute its input before the deadline");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    assert_eq!(exit_code, 13);
-    assert_eq!(
-        terminal.wait().expect("terminal cleanup"),
-        WaitResult::Exited(13)
-    );
-    let output = receive.recv_timeout(Duration::from_secs(5));
-    if output.is_err() {
-        closer.close();
-    }
-    reading.join().expect("output reader");
-    assert!(output
-        .expect("output EOF after cleanup")
-        .expect("terminal read")
-        .contains("PSEC_PTY_OK"));
+#[test]
+#[ignore = "requires a PSEC-capable Windows host"]
+fn processcontainer_pty_reports_timeout_and_kill() {
+    use mxc_sdk::v1::spawn_with_pty;
+
+    let mut request = psec_pty_request("cmd.exe /d /c pause");
+    request.timeout_ms = Some(1_000);
+    let process = spawn_with_pty(request, Default::default()).expect("spawn timed workload");
+    assert_eq!(process.wait().unwrap(), WaitResult::TimedOut);
+
+    let process = spawn_with_pty(psec_pty_request("cmd.exe /d /c pause"), Default::default())
+        .expect("spawn workload to kill");
+    process.kill().unwrap();
+    assert_eq!(process.wait().unwrap(), WaitResult::Exited(1));
 }
 
 #[test]

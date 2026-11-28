@@ -633,22 +633,16 @@ impl BaseContainerRunner {
 
 impl BaseContainerRunner {
     /// Set up and launch the BaseContainer child, returning a [`BaseChild`] the
-    /// caller runs to completion or wraps in a streaming handle. `stdio` selects
-    /// capture pipes, the caller's existing streams, or a new caller-owned ConPTY.
+    /// caller runs to completion (blocking) or wraps in a streaming handle. When
+    /// `capture` is set the child's stdio is wired to pipes the caller drives
+    /// (the streaming path); otherwise the child inherits the parent's std
+    /// handles / console (the run-to-completion path).
     fn spawn_base(
         &mut self,
         request: &ExecutionRequest,
         logger: &mut Logger,
-        stdio: StdioMode,
+        capture: bool,
     ) -> Result<BaseChild, ScriptResponse> {
-        let capture = stdio == StdioMode::Pipes;
-        let terminal = match stdio {
-            StdioMode::Pty(size) => Some(
-                super::terminal::Terminal::new(size)
-                    .map_err(|error| ScriptResponse::error(&format!("ConPTY creation: {error}")))?,
-            ),
-            StdioMode::Pipes | StdioMode::Inherit => None,
-        };
         let _ = writeln!(
             logger,
             "{EMOJI_SECTION} SECTION: Backend runner 'BaseContainer'"
@@ -743,8 +737,8 @@ impl BaseContainerRunner {
         // In capture mode (`StdioMode::Pipes`) we always take the pipe
         // path and wire the child to capture pipes that the streaming handle
         // reads from.
-        let pipe_mode = terminal.is_none()
-            && (capture || !std::io::stdout().is_terminal() || !std::io::stderr().is_terminal());
+        let pipe_mode =
+            capture || !std::io::stdout().is_terminal() || !std::io::stderr().is_terminal();
 
         if pipe_mode {
             if capture {
@@ -992,40 +986,41 @@ impl BaseContainerRunner {
                     .map(ProcessSecurityEnvironment::raw)
             })
             .expect("PSEC environment owner is initialized before launch");
-        let extended_startup = match SecurityEnvironmentStartupInfo::with_terminal(
-            si,
-            environment_handle,
-            &inherited_handles,
-            terminal.as_ref().map(super::terminal::Terminal::handle),
-        ) {
-            Ok(startup) => startup,
-            Err(primary) => {
-                let cleanup_error = capture_session
-                    .take()
-                    .map(|session| session.finish(None))
-                    .unwrap_or(Ok(()))
-                    .err();
-                let mut msg =
-                    format!("failed to attach the process security environment: {primary}");
-                if let Some(cleanup_error) = &cleanup_error {
-                    let _ = write!(
+        let extended_startup =
+            match SecurityEnvironmentStartupInfo::new(si, environment_handle, &inherited_handles) {
+                Ok(startup) => startup,
+                Err(primary) => {
+                    let cleanup_error = capture_session
+                        .take()
+                        .map(|session| session.finish(None))
+                        .unwrap_or(Ok(()))
+                        .err();
+                    let mut msg =
+                        format!("failed to attach the process security environment: {primary}");
+                    if let Some(cleanup_error) = &cleanup_error {
+                        let _ = write!(
                         msg,
                         "; additionally failed to discard the learning-mode trace: {cleanup_error}"
                     );
+                    }
+                    let _ = writeln!(logger, "Error: {msg}");
+                    log_base_network_policy_audit(
+                        request,
+                        &identity,
+                        OperationStatus::Failure,
+                        logger,
+                    );
+                    let failure_phase = if primary.is_api_unavailable()
+                        || cleanup_error.as_ref().is_some_and(
+                            crate::learning_mode_windows::LearningModeError::is_api_unavailable,
+                        ) {
+                        FailurePhase::BackendUnavailable
+                    } else {
+                        FailurePhase::LaunchFailed
+                    };
+                    return Err(ScriptResponse::failed(failure_phase, &msg));
                 }
-                let _ = writeln!(logger, "Error: {msg}");
-                log_base_network_policy_audit(request, &identity, OperationStatus::Failure, logger);
-                let failure_phase = if primary.is_api_unavailable()
-                    || cleanup_error.as_ref().is_some_and(
-                        crate::learning_mode_windows::LearningModeError::is_api_unavailable,
-                    ) {
-                    FailurePhase::BackendUnavailable
-                } else {
-                    FailurePhase::LaunchFailed
-                };
-                return Err(ScriptResponse::failed(failure_phase, &msg));
-            }
-        };
+            };
         let environment = (!current_env_ptr.is_null()).then_some(current_env_ptr);
         let result = unsafe {
             CreateProcessW(
@@ -1236,7 +1231,6 @@ impl BaseContainerRunner {
             thread: OwnedHandle::new(pi.hThread),
             pid: pi.dwProcessId,
             job: Some(job),
-            terminal,
             stdin_write: captured_stdin_write,
             stdout_read,
             stderr_read,
@@ -1267,7 +1261,6 @@ struct BaseChild {
     /// the job cannot be set up); the `Option` is retained so `kill()` can keep
     /// a root-only fallback as defense-in-depth.
     job: Option<UiJobObject>,
-    terminal: Option<super::terminal::Terminal>,
     stdin_write: Option<OwnedHandle>,
     stdout_read: Option<OwnedHandle>,
     stderr_read: Option<OwnedHandle>,
@@ -1342,7 +1335,8 @@ impl SandboxBackend for BaseContainerRunner {
 
         // Pipes → capture pipes the caller drives; Inherit → the child inherits
         // the binary's own std handles / console (a TTY when the binary has one).
-        let child = self.spawn_base(request, logger, stdio)?;
+        let capture = stdio == StdioMode::Pipes;
+        let child = self.spawn_base(request, logger, capture)?;
         Ok(Box::new(BaseContainerSandboxProcess::from_child(
             child, logger,
         )))
@@ -1361,7 +1355,6 @@ struct BaseContainerSandboxProcess {
     _thread: SendOwnedHandle,
     job: Option<UiJobObject>,
     pid: u32,
-    terminal: Option<super::terminal::Terminal>,
     stdin: Option<PipeWriter>,
     stdout: Option<InterruptiblePipeReader>,
     stderr: Option<InterruptiblePipeReader>,
@@ -1417,7 +1410,6 @@ impl BaseContainerSandboxProcess {
             _thread: thread,
             job: child.job.take(),
             pid: child.pid,
-            terminal: child.terminal.take(),
             stdin,
             stdout,
             stderr,
@@ -1650,9 +1642,6 @@ impl BaseContainerSandboxProcess {
             self.record_kill_failure(KillMethod::TerminateProcess, &error);
             return Err(std::io::Error::other(format!("TerminateProcess: {error}")));
         }
-        if let Some(terminal) = self.terminal.as_mut() {
-            terminal.close();
-        }
         Ok(())
     }
 
@@ -1860,45 +1849,6 @@ fn base_container_teardown_status(
 }
 
 impl SandboxProcess for BaseContainerSandboxProcess {
-    fn is_pty(&self) -> bool {
-        self.terminal.is_some()
-    }
-    fn pty_clone_reader_with_closer(
-        &self,
-    ) -> std::io::Result<crate::mxc_common::sandbox_process::PtyReaderWithCloser> {
-        self.terminal
-            .as_ref()
-            .ok_or_else(|| std::io::Error::other("process has no terminal"))?
-            .reader()
-    }
-    fn pty_clone_reader(&self) -> std::io::Result<crate::mxc_common::sandbox_process::PtyReader> {
-        self.pty_clone_reader_with_closer()
-            .map(|(reader, _)| reader)
-    }
-    fn pty_take_writer(&self) -> std::io::Result<Box<dyn std::io::Write + Send>> {
-        self.terminal
-            .as_ref()
-            .ok_or_else(|| std::io::Error::other("process has no terminal"))?
-            .writer()
-    }
-    fn pty_resize(&self, size: crate::mxc_common::sandbox_process::PtySize) -> std::io::Result<()> {
-        self.terminal
-            .as_ref()
-            .ok_or_else(|| std::io::Error::other("process has no terminal"))?
-            .resize(size)
-    }
-    fn pty_size(&self) -> std::io::Result<crate::mxc_common::sandbox_process::PtySize> {
-        self.terminal
-            .as_ref()
-            .ok_or_else(|| std::io::Error::other("process has no terminal"))?
-            .size()
-    }
-    fn pty_interrupt(&self) -> std::io::Result<()> {
-        self.terminal
-            .as_ref()
-            .ok_or_else(|| std::io::Error::other("process has no terminal"))?
-            .interrupt()
-    }
     fn output_metadata(&self) -> Option<&SandboxOutputMetadata> {
         self.output_metadata.as_ref()
     }
