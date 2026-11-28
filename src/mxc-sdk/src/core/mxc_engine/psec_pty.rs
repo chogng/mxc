@@ -21,14 +21,13 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 use terminal::Terminal;
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{
-    SetHandleInformation, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
-};
+use windows::Win32::Foundation::{SetHandleInformation, HANDLE, HANDLE_FLAGS, HANDLE_FLAG_INHERIT};
 use windows::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE};
 use windows::Win32::System::Console::HPCON;
 use windows::Win32::System::Threading::{
@@ -267,9 +266,17 @@ impl Drop for Attributes {
 fn launch(
     executable: &Path,
     console: HPCON,
-    handles: [HANDLE; 2],
+    pipes: [HANDLE; 2],
     job: &UiJobObject,
 ) -> io::Result<()> {
+    // An embedding host can inspect its standard handles before dispatching
+    // the SDK role. Give it valid handles until the executor binds ConPTY.
+    let bootstrap_stdio = File::options().read(true).write(true).open("NUL")?;
+    let bootstrap_handle = HANDLE(bootstrap_stdio.as_raw_handle());
+    // SAFETY: the File owns this handle through CreateProcessW.
+    unsafe { SetHandleInformation(bootstrap_handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT)? };
+    let handles = [pipes[0], pipes[1], bootstrap_handle];
+
     let app: Vec<u16> = executable.as_os_str().encode_wide().chain([0]).collect();
     let cwd: Vec<u16> = executable
         .parent()
@@ -283,7 +290,7 @@ fn launch(
     command.extend(
         format!(
             "\" {HELPER_ARGUMENT} {} {}",
-            handles[0].0 as usize, handles[1].0 as usize
+            pipes[0].0 as usize, pipes[1].0 as usize
         )
         .encode_utf16()
         .chain([0]),
@@ -332,12 +339,10 @@ fn launch(
     }
     let mut startup = STARTUPINFOEXW::default();
     startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
-    // The SDK host may itself have redirected stdio. Ask process creation
-    // to replace those handles with the executor's console endpoints.
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    startup.StartupInfo.hStdInput = INVALID_HANDLE_VALUE;
-    startup.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
-    startup.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
+    startup.StartupInfo.hStdInput = bootstrap_handle;
+    startup.StartupInfo.hStdOutput = bootstrap_handle;
+    startup.StartupInfo.hStdError = bootstrap_handle;
     startup.lpAttributeList = attributes.0;
     let mut info = PROCESS_INFORMATION::default();
     // SAFETY: the executable, mutable command line, and working directory
