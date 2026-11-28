@@ -191,25 +191,18 @@ pub(crate) fn build_profile_with_terminals(
     write_extra_seatbelt_rules(&mut out, request);
     write_ui_rules(&mut out, request, capture.as_ref());
 
-    if request
+    if let Some(config) = request
         .seatbelt
         .as_ref()
-        .is_some_and(|config| !config.allow_unix_sockets)
+        .filter(|config| !config.allow_unix_sockets)
     {
-        let allowed = request
-            .seatbelt
-            .as_ref()
-            .expect("restricted Unix socket policy has Seatbelt configuration")
-            .allowed_unix_socket_paths
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>();
+        let allowed = &config.allowed_unix_socket_paths;
         if allowed.is_empty() {
             out.push_str("(deny network-bind network-outbound (subpath \"/\"))\n");
         } else {
             out.push_str("(deny network-bind network-outbound (require-all (subpath \"/\")");
             for path in allowed {
-                let _ = write!(out, " (require-not (subpath {}))", quote_scheme(&path));
+                let _ = write!(out, " (require-not (subpath {}))", quote_scheme(path));
             }
             out.push_str("))\n");
         }
@@ -426,7 +419,7 @@ fn write_filesystem_deny(out: &mut String, paths: &ResolvedPaths) {
                 write_path_rule(
                     out,
                     "deny file-read* file-read-metadata file-write* network-bind network-outbound",
-                    &[hidden.clone()],
+                    std::slice::from_ref(hidden),
                 );
             } else {
                 let _ = write!(
