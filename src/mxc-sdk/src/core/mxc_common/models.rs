@@ -1073,6 +1073,10 @@ pub struct HyperlightConfig {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExecutionRequest {
+    /// Optional host control. Never accepted from the wire.
+    #[cfg(target_os = "linux")]
+    #[serde(skip)]
+    pub network_reaper: Option<std::sync::Arc<dyn super::sandbox_process::NetworkReaper>>,
     #[serde(skip)]
     pub bubblewrap_executable: Option<std::path::PathBuf>,
     /// Contract that produced this request, including typed SDK compatibility input.

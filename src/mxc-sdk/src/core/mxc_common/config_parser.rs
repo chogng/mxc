@@ -1795,6 +1795,8 @@ fn normalize_common_request_ir(
 
     Ok(ExecutionRequest {
         bubblewrap_executable: None,
+        #[cfg(target_os = "linux")]
+        network_reaper: None,
         source_contract: Some(source_contract),
         requested_sandbox_kind: Some(requested_sandbox_kind(cfg.containment.as_ref())),
         container_id,

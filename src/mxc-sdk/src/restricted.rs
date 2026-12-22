@@ -12,6 +12,9 @@ use std::path::PathBuf;
 /// Host-owned runtime controls, separate from workload-authored configuration.
 #[derive(Debug, Default)]
 pub struct RestrictedLaunchOptions {
+    /// Allow the host to finish reaping a stopped Linux network supervisor.
+    #[cfg(target_os = "linux")]
+    pub network_reaper: Option<std::sync::Arc<dyn crate::v1::NetworkReaper>>,
     /// A trusted Bubblewrap executable selected by the embedding application.
     pub bubblewrap_executable: Option<PathBuf>,
     /// Unix socket directories allowed by an otherwise socket-denying Seatbelt profile.
@@ -50,6 +53,10 @@ pub fn prepare_restricted(
             ErrorCode::UnsupportedContainment,
             "restricted launches require the host platform process backend",
         ));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        request.network_reaper = options.network_reaper.clone();
     }
     request.bubblewrap_executable = options.bubblewrap_executable.clone();
     #[cfg(target_os = "windows")]

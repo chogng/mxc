@@ -859,6 +859,7 @@ impl BubblewrapScriptRunner {
             network.userns_handed_off();
         }
         let mut watchdog = None;
+        let mut network_cleanup = None;
         let startup_result = startup
             .child_pid(&child)
             .map_err(|error| {
@@ -876,6 +877,9 @@ impl BubblewrapScriptRunner {
                 }
                 match proxy_network.as_mut() {
                     Some(network) => {
+                        network_cleanup = request.network_reaper.as_ref().and_then(|reaper| {
+                            proxy_network::NetworkCleanup::pin(reaper, child_pid)
+                        });
                         network.attach(child_pid, logger)?;
                         network.check_alive()
                     }
@@ -956,6 +960,7 @@ impl BubblewrapScriptRunner {
             .map(|watch| ProviderMonitor::watch(watch, Arc::clone(&child), group));
 
         Ok(BwrapChild {
+            network_cleanup,
             child,
             stdin,
             stdout,
@@ -980,6 +985,7 @@ impl BubblewrapScriptRunner {
 /// A spawned `bwrap` sandbox: the child process, its parent-side pipe ends,
 /// and the per-run private network state torn down once it exits.
 struct BwrapChild {
+    network_cleanup: Option<proxy_network::NetworkCleanup>,
     _deny_mountpoints: Option<tempfile::TempDir>,
     reaped: bool,
     /// The lock is what keeps [`ProviderMonitor`]'s thread from signalling a
@@ -1027,7 +1033,7 @@ impl BwrapChild {
         self.child.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn cleanup(&mut self, logger: &mut Logger) -> Result<(), String> {
+    fn cleanup(&mut self, logger: &mut Logger, completed: bool) -> Result<(), String> {
         // Stopping the supervisor closes the descriptor the monitor watches, so
         // disarming first is what keeps a normal teardown from reading as a
         // provider that died.
@@ -1036,8 +1042,12 @@ impl BwrapChild {
         // Slirp is the sandbox's only route out, so stopping it still cuts off a sandbox the
         // watchdog failed to stop.
         let stopped = self.watchdog.take().map_or(Ok(()), SandboxWatchdog::stop);
-        if let Some(mut network) = self.proxy_network.take() {
-            network.stop(logger);
+        if let Some(network) = self.proxy_network.take() {
+            let cleanup = self
+                .network_cleanup
+                .take()
+                .filter(|_| completed && self.reaped && stopped.is_ok());
+            network.finish(logger, cleanup);
         }
         stopped
     }
@@ -1059,13 +1069,13 @@ impl BubblewrapSandboxProcess {
         }
     }
 
-    fn run_teardown(&mut self) -> Result<(), String> {
+    fn run_teardown(&mut self, completed: bool) -> Result<(), String> {
         if self.teardown_done {
             return Ok(());
         }
         self.teardown_done = true;
         let mut logger = Logger::new(crate::mxc_common::logger::Mode::Buffer);
-        self.inner.cleanup(&mut logger)
+        self.inner.cleanup(&mut logger, completed)
     }
 
     fn provider_lost(&self) -> bool {
@@ -1363,8 +1373,20 @@ impl SandboxProcess for BubblewrapSandboxProcess {
         } else {
             match self.await_outcome() {
                 BwrapOutcome::Exited(status) => {
-                    self.inner.monitor.take();
-                    self.kill().and_then(|()| self.inner.reap()).map(|_| status)
+                    // Disarm before signalling the group. A pending provider loss
+                    // observed during the final read still fails this run.
+                    let lost = self
+                        .inner
+                        .monitor
+                        .take()
+                        .is_some_and(|mut monitor| monitor.disarm());
+                    self.kill().and_then(|()| self.inner.reap()).and_then(|_| {
+                        if lost {
+                            Err(std::io::Error::other(self.lost_provider_message()))
+                        } else {
+                            Ok(status)
+                        }
+                    })
                 }
                 BwrapOutcome::ProviderLost => {
                     let _ = self.kill();
@@ -1406,7 +1428,7 @@ impl SandboxProcess for BubblewrapSandboxProcess {
             pty.finish_native_bridge();
         }
         cancel_and_join_discard(pty_thread, &pty_canceller);
-        if let Err(error) = self.run_teardown() {
+        if let Err(error) = self.run_teardown(matches!(result, Ok(code) if code >= 0)) {
             self.inner.termination_error = Some(error.clone());
             return Err(match result {
                 Ok(_) => std::io::Error::other(error),
@@ -1430,7 +1452,7 @@ impl Drop for BubblewrapSandboxProcess {
         // a zombie.
         let _ = self.kill();
         let _ = self.inner.reap();
-        let _ = self.run_teardown();
+        let _ = self.run_teardown(false);
     }
 }
 

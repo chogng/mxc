@@ -8,10 +8,11 @@ use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::FileExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{mpsc, Condvar, Mutex, PoisonError};
+use std::sync::{mpsc, Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -19,7 +20,7 @@ use crate::mxc_common::filesystem_resolve::{resolve_mount_order, FsIntent};
 use crate::mxc_common::filesystem_symlink::resolve_through_symlinks;
 use crate::mxc_common::logger::Logger;
 use crate::mxc_common::models::{ContainerPolicy, ProxyAddress, ProxyHostPin};
-use crate::mxc_common::sandbox_process::group_kill;
+use crate::mxc_common::sandbox_process::{group_kill, NetworkReaper};
 use crate::mxc_common::termination_signals;
 use nix::errno::Errno;
 use nix::fcntl::{fcntl, FcntlArg, FdFlag, OFlag};
@@ -783,6 +784,32 @@ fn warn_skipped_ipv6_rules(kernel_ipv6: bool, logger: &mut Logger) {
     );
 }
 
+pub(crate) struct NetworkCleanup {
+    reaper: Arc<dyn NetworkReaper>,
+    init: OwnedFd,
+}
+
+impl NetworkCleanup {
+    /// Pin PID 1 before opening the workload gate. A launcher exit alone
+    /// cannot prove that the private PID namespace is empty.
+    pub(crate) fn pin(reaper: &Arc<dyn NetworkReaper>, pid: u32) -> Option<Self> {
+        use rustix::process::{pidfd_open, Pid, PidfdFlags};
+        let init = pidfd_open(Pid::from_raw(pid as i32)?, PidfdFlags::empty()).ok()?;
+        Some(Self {
+            reaper: Arc::clone(reaper),
+            init,
+        })
+    }
+
+    fn namespace_exited(&self) -> bool {
+        let mut pid = [PollFd::new(self.init.as_fd(), PollFlags::POLLIN)];
+        matches!(poll(&mut pid, 0_u16), Ok(1))
+            && pid[0]
+                .revents()
+                .is_some_and(|e| e.contains(PollFlags::POLLIN))
+    }
+}
+
 pub(crate) struct ProxyNetworkNamespace {
     state_dir: TempDir,
     supervisor: Supervisor,
@@ -1107,13 +1134,69 @@ impl ProxyNetworkNamespace {
         )
     }
 
+    /// Hand off only the final wait, after both the private PID namespace
+    /// and the network provider have stopped executing user code.
+    pub(crate) fn finish(mut self, logger: &mut Logger, cleanup: Option<NetworkCleanup>) {
+        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+        if let Some(cleanup) =
+            cleanup.filter(|job| job.namespace_exited() && self.provider_stopping())
+        {
+            cleanup.reaper.reap(Box::new(move || {
+                let mut log = Logger::new(crate::mxc_common::logger::Mode::Buffer);
+                self.stop_by(&mut log, deadline);
+                log.get_buffer().to_owned()
+            }));
+        } else {
+            self.stop_by(logger, deadline);
+        }
+    }
+
+    fn provider_stopping(&mut self) -> bool {
+        // At this point the shell waits for its only child, slirp. Pin the
+        // proc file before closing the exit pipe so PID reuse cannot satisfy
+        // the check. A missing proc entry or extra child means inline cleanup.
+        let parent = self.supervisor.id();
+        let Ok(children) = fs::read_to_string(format!("/proc/{parent}/task/{parent}/children"))
+        else {
+            return false;
+        };
+        let Ok(pid) = children.trim().parse::<u32>() else {
+            return false;
+        };
+        let Ok(stat) = File::open(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        self.exit_writer.take();
+        // Wait briefly for the provider to enter do_exit(). Waiting for pidfd readability here
+        // would also wait for the kernel's synchronous TAP destruction.
+        for _ in 0..5 {
+            thread::sleep(Duration::from_micros(200));
+            let mut bytes = [0; 1024];
+            let Ok(n) = stat.read_at(&mut bytes, 0) else {
+                return false;
+            };
+            let Ok(line) = std::str::from_utf8(&bytes[..n]) else {
+                return false;
+            };
+            match provider_exiting(line, parent) {
+                Some(true) => return true,
+                Some(false) => continue,
+                None => return false,
+            }
+        }
+        false
+    }
+
     /// Stop slirp and reap the namespace supervisor.
     pub(crate) fn stop(&mut self, logger: &mut Logger) {
+        self.stop_by(logger, Instant::now() + SHUTDOWN_TIMEOUT);
+    }
+
+    fn stop_by(&mut self, logger: &mut Logger, deadline: Instant) {
         // Release the PID pipe too: a supervisor still waiting for the sandbox
         // PID sees EOF and exits rather than lingering.
         self.pid_writer.take();
         self.exit_writer.take();
-        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
         self.supervisor.wait_for_shutdown(deadline);
         loop {
             match self.supervisor.poll() {
@@ -1155,6 +1238,21 @@ impl ProxyNetworkNamespace {
             }
         }
     }
+}
+
+// /proc/<pid>/stat fields 4, 9 and 20. The command name may contain
+// spaces or parentheses. PF_EXITING applies to one task, so require a
+// single-threaded provider parented by this supervisor.
+fn provider_exiting(stat: &str, parent: u32) -> Option<bool> {
+    let mut fields = stat.rsplit_once(')')?.1.split_ascii_whitespace();
+    if fields.nth(1)?.parse::<u32>().ok()? != parent {
+        return None;
+    }
+    let flags = fields.nth(4)?.parse::<u32>().ok()?;
+    if fields.nth(10)? != "1" {
+        return None;
+    }
+    Some(flags & libc::PF_EXITING as u32 != 0)
 }
 
 impl Drop for ProxyNetworkNamespace {
@@ -6104,6 +6202,21 @@ exec sleep 30
             pid_writer: Some(File::from(pid_writer)),
             _exit_writer: exit_writer,
         }
+    }
+
+    #[test]
+    fn provider_exit_requires_the_expected_parent_and_a_single_exiting_thread() {
+        let stat = |flags, threads| {
+            format!("41 (provider ) name) D 42 1 2 3 4 {flags} 0 0 0 0 0 0 0 0 0 0 {threads} 0")
+        };
+        assert_eq!(provider_exiting(&stat(0, 1), 42), Some(false));
+        assert_eq!(
+            provider_exiting(&stat(libc::PF_EXITING | 8, 1), 42),
+            Some(true)
+        );
+        assert_eq!(provider_exiting(&stat(libc::PF_EXITING, 2), 42), None);
+        assert_eq!(provider_exiting(&stat(libc::PF_EXITING, 1), 43), None);
+        assert_eq!(provider_exiting("41 (incomplete) D 42", 42), None);
     }
 
     #[test]

@@ -254,6 +254,8 @@ fn policy_projection(request: &ExecutionRequest) -> Value {
         requested_sandbox_kind: _excluded_requested_sandbox_kind,
         // Host-resolved launcher location does not change sandbox policy.
         bubblewrap_executable: _excluded_bubblewrap_executable,
+        #[cfg(target_os = "linux")]
+            network_reaper: _excluded_network_reaper,
         container_id,
         working_directory,
         script_timeout,

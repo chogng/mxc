@@ -331,6 +331,8 @@ pub mod v1 {
             )
         }
     }
+    #[cfg(target_os = "linux")]
+    pub use crate::mxc_common::sandbox_process::NetworkReaper;
     #[cfg(windows)]
     pub use crate::mxc_common::system_dir::resolve_system_directory;
     pub use crate::restricted::{prepare_restricted, RestrictedLaunch, RestrictedLaunchOptions};

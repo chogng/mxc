@@ -27,6 +27,14 @@ use crate::mxc_common::validator::{
     validate_common, validate_network_policy_support, NetworkPolicySupport,
 };
 
+/// Host-owned executor for a stopped network provider. Implementations must
+/// bound outstanding work, run rejected jobs inline and drain on shutdown.
+/// A non-empty return value contains shutdown diagnostics.
+#[cfg(target_os = "linux")]
+pub trait NetworkReaper: std::fmt::Debug + Send + Sync {
+    fn reap(&self, finish: Box<dyn FnOnce() -> String + Send>);
+}
+
 #[cfg(unix)]
 pub type OwnedPipe = std::os::fd::OwnedFd;
 #[cfg(windows)]
