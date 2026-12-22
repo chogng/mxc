@@ -751,10 +751,6 @@ impl BubblewrapScriptRunner {
             args.len()
         );
 
-        // A PTY already supplies the controlling session used by foreground jobs.
-        if !matches!(stdio, StdioMode::Pty(_)) {
-            args.insert(0, "--new-session".into());
-        }
         // 3. Spawn `bwrap`.
         let mut command = Command::new(&bwrap);
         // The confined command can read bwrap's exec-time environment through
