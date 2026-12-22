@@ -597,6 +597,22 @@ fn leading_number(component: &str) -> Option<u32> {
     component[..end].parse().ok()
 }
 
+/// Probe the host-selected executable without consulting PATH or its advisory cache.
+#[cfg(target_os = "linux")]
+pub(crate) fn probe_bwrap_at(path: &Path) -> Result<ProbedBwrap, BwrapUnavailable> {
+    ensure_filter_architecture()?;
+    probe_bwrap_uncached_with(|| {
+        let is_setuid = bwrap_is_setuid(path)?;
+        let output = run_version_command_until(
+            path,
+            &["--version"],
+            Instant::now() + BWRAP_VERSION_TIMEOUT,
+            BWRAP_VERSION_TIMEOUT,
+        )?;
+        Ok((path.to_owned(), output, is_setuid))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1310,20 +1326,4 @@ printf 'bubblewrap 0.5.0\n'"#,
         release_tx.send(()).unwrap();
         assert_eq!(first.join().unwrap(), Err(BwrapUnavailable::NotFound));
     }
-}
-
-/// Probe the host-selected executable without consulting PATH or its advisory cache.
-#[cfg(target_os = "linux")]
-pub(crate) fn probe_bwrap_at(path: &Path) -> Result<ProbedBwrap, BwrapUnavailable> {
-    ensure_filter_architecture()?;
-    probe_bwrap_uncached_with(|| {
-        let is_setuid = bwrap_is_setuid(path)?;
-        let output = run_version_command_until(
-            path,
-            &["--version"],
-            Instant::now() + BWRAP_VERSION_TIMEOUT,
-            BWRAP_VERSION_TIMEOUT,
-        )?;
-        Ok((path.to_owned(), output, is_setuid))
-    })
 }

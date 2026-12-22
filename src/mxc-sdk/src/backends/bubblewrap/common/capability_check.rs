@@ -9,7 +9,10 @@ use crate::bwrap_common::proxy_network::{has_exited_unreaped, STARTUP_TIMEOUT};
 
 pub(crate) fn wait_for_capability_drop(child_pid: u32, launcher: &Child) -> Result<(), String> {
     let path = format!("/proc/{child_pid}/status");
-    let deadline = Instant::now() + STARTUP_TIMEOUT;
+    let start = Instant::now();
+    let deadline = start + STARTUP_TIMEOUT;
+    // The PID can arrive just before bwrap clears its capabilities.
+    let fast_until = start + Duration::from_millis(10);
     loop {
         let status = std::fs::read_to_string(&path).map_err(|error| {
             format!("Bubblewrap: could not read the sandbox's capabilities from {path}: {error}")
@@ -22,7 +25,8 @@ pub(crate) fn wait_for_capability_drop(child_pid: u32, launcher: &Child) -> Resu
         {
             return Err("Bubblewrap: bwrap exited during sandbox setup".into());
         }
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
             return Err(format!(
                 "Bubblewrap: the sandbox still held capabilities {}s after startup ({}), so the \
                  workload was not started. Bubblewrap ignores a refused capability drop when run \
@@ -32,7 +36,12 @@ pub(crate) fn wait_for_capability_drop(child_pid: u32, launcher: &Child) -> Resu
                 capability_summary(&status),
             ));
         }
-        thread::sleep(Duration::from_millis(10));
+        let delay = if now < fast_until {
+            Duration::from_micros(500)
+        } else {
+            Duration::from_millis(10)
+        };
+        thread::sleep(delay.min(deadline.saturating_duration_since(now)));
     }
 }
 
