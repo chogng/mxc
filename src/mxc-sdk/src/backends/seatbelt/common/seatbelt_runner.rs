@@ -73,44 +73,6 @@ fn exit_cleanup_timeout() -> Duration {
     CLEANUP_TIMEOUT
 }
 
-/// Env var keys the cooperative proxy manages. When a proxy is active these
-/// are stripped from the caller-supplied environment so sandboxed code cannot
-/// override the `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` values we inject (or
-/// re-enable a `NO_PROXY` bypass). `ALL_PROXY` is the catch-all curl/libcurl
-/// and many HTTP clients honor for every scheme, so leaving it caller-settable
-/// would let sandboxed code redirect or bypass the proxy. Mirrors the
-/// Bubblewrap backend's `PROXY_ENV_KEYS`.
-const PROXY_ENV_KEYS: &[&str] = &[
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
-    "NO_PROXY",
-    "no_proxy",
-];
-
-/// Proxy env var keys injected (pointing at the resolved proxy URL) when a
-/// proxy is active. `NO_PROXY` is intentionally absent — see the module docs
-/// and [`resolve_environment`].
-const PROXY_INJECT_KEYS: &[&str] = &[
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
-];
-
-// ---------------------------------------------------------------------------
-// FFI declarations for Apple's sandbox API (libsandbox.dylib).
-//
-// `sandbox_init` is declared in <sandbox.h> and marked deprecated since
-// macOS 10.8, but is still shipped and used by first-party apps through
-// macOS 15+.
-// ---------------------------------------------------------------------------
-
 /// Whether `sandbox_init` resolves in this process, as the exec path needs.
 pub(crate) fn sandbox_init_available() -> bool {
     // SAFETY: `dlsym` only reads the NUL-terminated symbol name.
@@ -340,7 +302,7 @@ fn spawn_exec(
             return Err(discard_capture(
                 capture,
                 launch_failed_response(spawn_error(&error)),
-            ))
+            ));
         }
     };
 
@@ -765,6 +727,13 @@ impl SandboxProcess for SeatbeltSandboxProcess {
             })
     }
 
+    fn pty_interrupt(&self) -> std::io::Result<()> {
+        self.pty
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("process has no PTY"))?
+            .interrupt()
+    }
+
     fn pty_size(&self) -> std::io::Result<PtySize> {
         let size = self
             .pty
@@ -855,7 +824,7 @@ impl SandboxProcess for SeatbeltSandboxProcess {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     "Seatbelt: killed process did not become reapable within 5 seconds",
-                ))
+                ));
             }
             Err(WaitError::Io(error)) => return Err(error),
         }
@@ -1210,13 +1179,13 @@ fn resolved_working_directory_opt(
         Ok(_) => {
             return Err(ProfileError::Policy(format!(
                 "Seatbelt working directory '{absolute}' is not a directory"
-            )))
+            )));
         }
         Err(e) => {
             return Err(classify_io_error(
                 format!("Seatbelt working directory '{absolute}' is not usable: {e}"),
                 &e,
-            ))
+            ));
         }
     }
     resolve_policy_path(&absolute)
@@ -1285,17 +1254,24 @@ fn resolve_environment(
     working_directory: Option<&str>,
 ) -> Vec<(String, String)> {
     let resolved = resolved_env(request, working_directory);
-    let strip_caller_proxy = proxy_address.is_some();
-    let mut pairs: Vec<(String, String)> = env_pairs(&resolved)
+    let mut pairs = env_pairs(&resolved)
         .into_iter()
-        .filter(|(key, _)| !strip_caller_proxy || !PROXY_ENV_KEYS.contains(key))
-        .map(|(key, value)| (key.to_string(), value.to_string()))
-        .collect();
-    if let Some(addr) = proxy_address {
-        let url = addr.to_url();
-        for key in PROXY_INJECT_KEYS {
-            pairs.push((key.to_string(), url.clone()));
-        }
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect::<Vec<_>>();
+    if let Some(address) = proxy_address {
+        let entries = pairs
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>();
+        pairs =
+            crate::mxc_common::proxy_env::apply_cooperative_proxy_env(&entries, &address.to_url())
+                .into_iter()
+                .filter_map(|entry| {
+                    entry
+                        .split_once('=')
+                        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                })
+                .collect();
     }
     pairs
 }

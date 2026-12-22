@@ -204,12 +204,14 @@ function Invoke-ProcessContainerStreamingTests {
     $dotnetTests = Join-Path $bundle 'dotnet\Microsoft.Mxc.Sdk.Tests.exe'
     $node = Join-Path $bundle 'node\node.exe'
     $nodeSuiteRoot = Join-Path $bundle 'sdk-integration'
-    foreach ($file in $rustTests, $dotnetTests, $node, (Join-Path $nodeSuiteRoot 'dist\windows-process-container.test.js'), (Join-Path $nodeSuiteRoot 'dist\dev.test.js')) {
+    foreach ($file in $rustTests, $dotnetTests, $node, (Join-Path $bundle 'inproc\wxc-psec-pty.exe'), (Join-Path $nodeSuiteRoot 'dist\windows-process-container.test.js'), (Join-Path $nodeSuiteRoot 'dist\dev.test.js')) {
         Assert-File -Path $file
     }
 
     foreach ($rustCase in 'streaming_processcontainer_bidirectional_stdio', 'dev_json_processcontainer_capture_and_pipes',
         'dev_json_processcontainer_policy_feedback_restricts_current_request',
+        'processcontainer_pty_streams_console_and_preserves_policy',
+        'processcontainer_pty_reports_timeout_and_kill',
         'inherited_stdio_processcontainer_uses_caller_stdio',
         'merged_pipes_processcontainer_preserves_order_and_stdin_eof',
         'merged_pipes_processcontainer_keeps_other_output_handle_open',

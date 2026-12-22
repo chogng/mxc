@@ -297,6 +297,9 @@ fn invoke_execution_request(
     }
 }
 
+#[cfg(windows)]
+pub(crate) mod psec_pty;
+
 /// Spawn a sandbox attached to an MXC-owned pseudo-terminal.
 pub fn spawn_with_pty(
     request: &ExecutionRequest,
@@ -306,6 +309,21 @@ pub fn spawn_with_pty(
         request,
         Logger::new(Mode::Buffer),
         |request, logger| dispatch::spawn_pty_runner(request, logger, size),
+    )
+}
+
+#[cfg(windows)]
+pub(crate) fn spawn_with_psec_pty_executor(
+    request: &ExecutionRequest,
+    size: crate::mxc_common::sandbox_process::PtySize,
+    executor: &std::path::Path,
+) -> Result<Box<dyn SandboxProcess>, Error> {
+    spawn_execution_request_with_logger_and(
+        request,
+        Logger::new(Mode::Buffer),
+        |request, logger| {
+            dispatch::spawn_pty_runner_with_executor(request, logger, size, Some(executor))
+        },
     )
 }
 
@@ -767,6 +785,10 @@ impl SandboxProcess for TelemetryProcess {
         self.inner().pty_resize(size)
     }
 
+    fn pty_interrupt(&self) -> std::io::Result<()> {
+        self.inner().pty_interrupt()
+    }
+
     fn pty_size(&self) -> std::io::Result<PtySize> {
         self.inner().pty_size()
     }
@@ -935,6 +957,10 @@ impl SandboxProcess for ProcessWithWarnings {
         self.inner.pty_resize(size)
     }
 
+    fn pty_interrupt(&self) -> std::io::Result<()> {
+        self.inner.pty_interrupt()
+    }
+
     fn pty_size(&self) -> std::io::Result<PtySize> {
         self.inner.pty_size()
     }
@@ -1002,6 +1028,7 @@ mod telemetry_process_tests {
         calls: Arc<AtomicUsize>,
         stdin_closer_calls: Arc<AtomicUsize>,
         pty_reader_calls: Arc<AtomicUsize>,
+        pty_interrupt_calls: Arc<AtomicUsize>,
         pty_closer_calls: Arc<AtomicUsize>,
         timeout_kill_calls: Arc<AtomicUsize>,
     }
@@ -1020,6 +1047,11 @@ mod telemetry_process_tests {
         fn take_native_stdio(&mut self) -> std::io::Result<Option<NativeStdio>> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(None)
+        }
+
+        fn pty_interrupt(&self) -> std::io::Result<()> {
+            self.pty_interrupt_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
         }
 
         fn take_stdin(&mut self) -> Option<Box<dyn std::io::Write + Send>> {
@@ -1473,6 +1505,7 @@ mod telemetry_process_tests {
         let telemetry_calls = Arc::new(AtomicUsize::new(0));
         let telemetry_closer_calls = Arc::new(AtomicUsize::new(0));
         let telemetry_pty_reader_calls = Arc::new(AtomicUsize::new(0));
+        let telemetry_pty_interrupt_calls = Arc::new(AtomicUsize::new(0));
         let telemetry_pty_closer_calls = Arc::new(AtomicUsize::new(0));
         let telemetry_timeout_calls = Arc::new(AtomicUsize::new(0));
         let mut telemetry = TelemetryProcess::new(
@@ -1480,6 +1513,7 @@ mod telemetry_process_tests {
                 calls: Arc::clone(&telemetry_calls),
                 stdin_closer_calls: Arc::clone(&telemetry_closer_calls),
                 pty_reader_calls: Arc::clone(&telemetry_pty_reader_calls),
+                pty_interrupt_calls: Arc::clone(&telemetry_pty_interrupt_calls),
                 pty_closer_calls: Arc::clone(&telemetry_pty_closer_calls),
                 timeout_kill_calls: Arc::clone(&telemetry_timeout_calls),
             }),
@@ -1496,16 +1530,19 @@ mod telemetry_process_tests {
         assert!(telemetry.stdin_closer().is_none());
         let (_, telemetry_pty_closer) = telemetry.pty_clone_reader_with_closer().unwrap();
         telemetry_pty_closer.unwrap().close();
+        telemetry.pty_interrupt().unwrap();
         telemetry.kill_for_timeout().unwrap();
         assert_eq!(telemetry_calls.load(Ordering::SeqCst), 1);
         assert_eq!(telemetry_closer_calls.load(Ordering::SeqCst), 1);
         assert_eq!(telemetry_pty_reader_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(telemetry_pty_interrupt_calls.load(Ordering::SeqCst), 1);
         assert_eq!(telemetry_pty_closer_calls.load(Ordering::SeqCst), 1);
         assert_eq!(telemetry_timeout_calls.load(Ordering::SeqCst), 1);
 
         let warning_calls = Arc::new(AtomicUsize::new(0));
         let warning_closer_calls = Arc::new(AtomicUsize::new(0));
         let warning_pty_reader_calls = Arc::new(AtomicUsize::new(0));
+        let warning_pty_interrupt_calls = Arc::new(AtomicUsize::new(0));
         let warning_pty_closer_calls = Arc::new(AtomicUsize::new(0));
         let warning_timeout_calls = Arc::new(AtomicUsize::new(0));
         let mut with_warnings = ProcessWithWarnings::wrap(
@@ -1513,6 +1550,7 @@ mod telemetry_process_tests {
                 calls: Arc::clone(&warning_calls),
                 stdin_closer_calls: Arc::clone(&warning_closer_calls),
                 pty_reader_calls: Arc::clone(&warning_pty_reader_calls),
+                pty_interrupt_calls: Arc::clone(&warning_pty_interrupt_calls),
                 pty_closer_calls: Arc::clone(&warning_pty_closer_calls),
                 timeout_kill_calls: Arc::clone(&warning_timeout_calls),
             }),
@@ -1522,10 +1560,12 @@ mod telemetry_process_tests {
         assert!(with_warnings.stdin_closer().is_none());
         let (_, warning_pty_closer) = with_warnings.pty_clone_reader_with_closer().unwrap();
         warning_pty_closer.unwrap().close();
+        with_warnings.pty_interrupt().unwrap();
         with_warnings.kill_for_timeout().unwrap();
         assert_eq!(warning_calls.load(Ordering::SeqCst), 1);
         assert_eq!(warning_closer_calls.load(Ordering::SeqCst), 1);
         assert_eq!(warning_pty_reader_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(warning_pty_interrupt_calls.load(Ordering::SeqCst), 1);
         assert_eq!(warning_pty_closer_calls.load(Ordering::SeqCst), 1);
         assert_eq!(warning_timeout_calls.load(Ordering::SeqCst), 1);
     }

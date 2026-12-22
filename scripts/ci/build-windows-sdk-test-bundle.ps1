@@ -128,6 +128,7 @@ $testArtifacts = Invoke-CargoBuild (@('test') + $sdkPackage + @(
     '--test', 'isolation_session', '--test', 'sdk_helpers',
     '--test', 'streaming_processcontainer',
     '--test', 'wxc_e2e_tests_e2e_isolation_session_console', '--no-run'))
+$psecPty = Get-CargoExecutable $testArtifacts 'wxc-psec-pty'
 $probeArtifacts = Invoke-CargoBuild (@('build') + $sdkPackage + @('--example', 'sta_probe'))
 $servicesProbe = Get-CargoExecutable (Invoke-CargoBuild @('build', '-p', 'wxc_ui_probe')) 'wxc-ui-probe'
 $nativeFeatures = 'isolation_session,wslc'
@@ -236,7 +237,7 @@ Copy-Item -LiteralPath $testWxcExec, $testAttachedConsole -Destination $inproc
 
 # The Rust SDK starts the WSLC daemon from beside the running test binary, and
 # both load wslcsdk.dll from there.
-Copy-Item -LiteralPath $wslcDaemon, $wslcSdk -Destination $inproc
+Copy-Item -LiteralPath $wslcDaemon, $wslcSdk, $psecPty -Destination $inproc
 
 $nodeExe = (Get-Command node -CommandType Application | Select-Object -First 1).Source
 Copy-Item -LiteralPath $nodeExe, (Join-Path (Split-Path -Parent $nodeExe) 'LICENSE') -Destination (New-Directory (Join-Path $OutputDirectory 'node'))
@@ -314,6 +315,7 @@ $required = @(
     'inproc\attached_console_ffi.exe',
     'inproc\mxc-sdk-helpers-tests.exe',
     'inproc\mxc-sdk-process-container-streaming-tests.exe',
+    'inproc\wxc-psec-pty.exe',
     'inproc\mxc-sdk-wslc-streaming-tests.exe',
     'inproc\wxc-wslc-daemon.exe',
     'inproc\wslcsdk.dll',
@@ -398,6 +400,8 @@ $requiredProcessContainerTests = @(
     'streaming_processcontainer_bidirectional_stdio'
     'dev_json_processcontainer_capture_and_pipes'
     'dev_json_processcontainer_policy_feedback_restricts_current_request'
+    'processcontainer_pty_streams_console_and_preserves_policy'
+    'processcontainer_pty_reports_timeout_and_kill'
     'inherited_stdio_processcontainer_uses_caller_stdio'
     'merged_pipes_processcontainer_preserves_order_and_stdin_eof'
     'merged_pipes_processcontainer_keeps_other_output_handle_open'

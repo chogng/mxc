@@ -64,6 +64,8 @@ pub(crate) mod com_apartment;
 #[cfg(target_os = "windows")]
 pub mod diagnostic;
 #[cfg(target_os = "windows")]
+pub mod filesystem_dacl;
+#[cfg(target_os = "windows")]
 pub mod filesystem_security;
 #[cfg(target_os = "windows")]
 pub mod process_util;

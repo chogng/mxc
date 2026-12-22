@@ -4,11 +4,9 @@
 //! Cooperative HTTP/HTTPS proxy env-var handling shared by the Linux
 //! (Bubblewrap and LXC) and WSLc backends.
 //!
-//! When a backend cannot install a netfilter drop-floor (WSLc has no
-//! iptables in its kernel; Bubblewrap deliberately skips iptables while a
-//! proxy is active), per-host network policy is enforced *cooperatively*:
-//! the sandboxed process is handed `HTTP_PROXY` / `HTTPS_PROXY` env vars and
-//! cooperating clients (curl, requests, apt, …) route through the proxy.
+//! Cooperating clients (curl, requests, apt, …) route through the supplied
+//! `HTTP_PROXY` / `HTTPS_PROXY` environment. Each backend separately owns its
+//! network isolation and firewall; these variables do not enforce that boundary.
 //!
 //! Two hygiene rules make this robust:
 //! 1. **Scrub** every caller-supplied proxy env var ([`PROXY_ENV_KEYS`]) so a
@@ -19,8 +17,8 @@
 //!    configured URL — never `NO_PROXY` (a host exemption list, not a target).
 //!
 //! `NO_PROXY` is kept out of [`PROXY_SET_KEYS`] and handled per-backend:
-//! - Bubblewrap uses `--clearenv` + `PROXY_SET_KEYS`, so it never emits
-//!   `NO_PROXY` (a stray exemption would bypass the proxy's host filtering).
+//! - Bubblewrap uses `--clearenv`, sets `PROXY_SET_KEYS`, and emits empty
+//!   `NO_PROXY`/`no_proxy` values so its prepared environment has no exemptions.
 //! - WSLc ([`apply_cooperative_proxy_env`]) *merges* over the image's baked-in
 //!   `ENV`, so an image `NO_PROXY=*` could survive. To neutralize it, WSLc
 //!   sets `NO_PROXY`/`no_proxy` ([`PROXY_NEUTRALIZE_KEYS`]) to the *empty*
@@ -51,10 +49,14 @@ pub const PROXY_ENV_KEYS: &[&str] = &[
     "HTTPS_PROXY",
     "ALL_PROXY",
     "FTP_PROXY",
+    "WS_PROXY",
+    "WSS_PROXY",
     "http_proxy",
     "https_proxy",
     "all_proxy",
     "ftp_proxy",
+    "ws_proxy",
+    "wss_proxy",
     "NO_PROXY",
     "no_proxy",
 ];
@@ -69,16 +71,20 @@ pub const PROXY_SET_KEYS: &[&str] = &[
     "HTTPS_PROXY",
     "ALL_PROXY",
     "FTP_PROXY",
+    "WS_PROXY",
+    "WSS_PROXY",
     "http_proxy",
     "https_proxy",
     "all_proxy",
     "ftp_proxy",
+    "ws_proxy",
+    "wss_proxy",
 ];
 
 /// Proxy env var keys that [`apply_cooperative_proxy_env`] sets to the *empty
 /// string* to neutralize any inherited (e.g. image-baked) value. Forcing
 /// `NO_PROXY` empty exempts nothing, so all cooperating traffic still routes
-/// through the proxy. (Bubblewrap uses `--clearenv` and does not use these.)
+/// through the proxy. Bubblewrap also emits these empty values after `--clearenv`.
 pub const PROXY_NEUTRALIZE_KEYS: &[&str] = &["NO_PROXY", "no_proxy"];
 
 /// Returns the key portion of a `"KEY=VALUE"` env entry (the whole string if
@@ -297,8 +303,29 @@ pub fn apply_cooperative_proxy_env(caller_env: &[String], proxy_url: &str) -> Ve
         .cloned()
         .collect();
 
+    let all_proxy = caller_env
+        .iter()
+        .filter_map(|entry| entry.split_once('='))
+        .find(|(key, _)| key.eq_ignore_ascii_case("ALL_PROXY"))
+        .and_then(|(_, value)| url::Url::parse(value).ok())
+        .filter(|url| matches!(url.scheme(), "socks5" | "socks5h"))
+        .and_then(|url| {
+            let target = url::Url::parse(proxy_url).ok()?;
+            Some(format!(
+                "{}://{}:{}",
+                url.scheme(),
+                target.host_str()?,
+                target.port_or_known_default()?
+            ))
+        })
+        .unwrap_or_else(|| proxy_url.to_owned());
     for key in PROXY_SET_KEYS {
-        effective.push(format!("{key}={proxy_url}"));
+        let value = if key.eq_ignore_ascii_case("ALL_PROXY") {
+            &all_proxy
+        } else {
+            proxy_url
+        };
+        effective.push(format!("{key}={value}"));
     }
 
     // Neutralize any inherited NO_PROXY: WSLc merges over the image's ENV, so

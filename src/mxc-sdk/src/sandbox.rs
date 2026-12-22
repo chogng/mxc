@@ -592,6 +592,11 @@ impl MxcPtyProcess {
         self.lock_process().try_wait()
     }
 
+    /// Interrupt the terminal's current foreground process group.
+    pub fn interrupt(&self) -> std::io::Result<()> {
+        self.lock_process().pty_interrupt()
+    }
+
     /// Kill the container process tree where supported. In an existing
     /// IsolationSession, the requested command and its children may continue
     /// running, as with [`MxcProcess::kill`].
@@ -607,7 +612,7 @@ impl MxcPtyProcess {
 
     /// Wait for the container process to exit, draining untaken terminal output.
     ///
-    /// Untaken input requests canonical-mode terminal EOF. Raw-mode applications
+    /// On Unix, untaken input requests canonical-mode terminal EOF. Raw-mode applications
     /// must use their own completion protocol. Output draining is cancelled after
     /// the foreground process exits so descendants cannot keep this call waiting.
     pub fn wait(&self) -> std::io::Result<WaitResult> {

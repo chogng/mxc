@@ -142,6 +142,10 @@ impl From<crate::mxc_common::wire::Containment> for ContainmentBackend {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SeatbeltConfig {
+    #[serde(skip)]
+    pub allow_unix_sockets: bool,
+    #[serde(skip)]
+    pub allowed_unix_socket_paths: Vec<String>,
     /// Optional override of the generated TinyScheme profile.
     #[serde(rename = "profileOverride", skip_serializing_if = "Option::is_none")]
     pub profile_override: Option<String>,
@@ -227,6 +231,8 @@ fn default_nested_pty() -> bool {
 impl Default for SeatbeltConfig {
     fn default() -> Self {
         Self {
+            allow_unix_sockets: true,
+            allowed_unix_socket_paths: Vec::new(),
             profile_override: None,
             gui_access: false,
             nested_pty: true,
@@ -540,7 +546,7 @@ impl ProxyHostPin {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProxyAddress {
     pub address: String,
     pub port: u16,
@@ -672,7 +678,7 @@ pub fn unbracket_host(host: &str) -> &str {
 }
 
 /// Normalized runtime proxy configuration.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct ProxyConfig {
     pub address: Option<ProxyAddress>,
 }
@@ -787,13 +793,13 @@ impl LearningModeCapability {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProcessContainerServicesPolicy {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enumerate_visible: Option<bool>,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ContainerPolicy {
     pub least_privilege_mode: bool,
     pub capabilities: Vec<String>,
@@ -1065,12 +1071,17 @@ pub struct HyperlightConfig {
     pub runtime: HyperlightRuntime,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExecutionRequest {
+    #[serde(skip)]
+    pub bubblewrap_executable: Option<std::path::PathBuf>,
     /// Contract that produced this request, including typed SDK compatibility input.
     ///
     /// Direct internal construction may omit contract attribution.
-    #[serde(serialize_with = "serialize_source_contract")]
+    #[serde(
+        serialize_with = "serialize_source_contract",
+        deserialize_with = "deserialize_source_contract"
+    )]
     pub source_contract: Option<crate::mxc_contract::ContractVersion>,
     /// Caller-requested containment kind, independent of telemetry preferences.
     #[serde(skip)]
@@ -1156,6 +1167,20 @@ where
     value
         .map(crate::mxc_contract::ContractVersion::as_str)
         .serialize(serializer)
+}
+
+fn deserialize_source_contract<'de, D>(
+    deserializer: D,
+) -> Result<Option<crate::mxc_contract::ContractVersion>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer)?
+        .map(|value| {
+            crate::mxc_contract::ContractVersion::parse_exact(&value)
+                .ok_or_else(|| serde::de::Error::custom("invalid source contract"))
+        })
+        .transpose()
 }
 
 /// Where a [`ResolvedWorkingDirectory`] came from.

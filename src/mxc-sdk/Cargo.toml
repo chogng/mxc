@@ -1,4 +1,5 @@
 [package]
+workspace = ".."
 name = "mxc-sdk"
 version.workspace = true
 edition.workspace = true
@@ -34,6 +35,11 @@ path = "src/bin/windows_sandbox_daemon/portable_main.rs"
 [[bin]]
 name = "wxc-windows-sandbox-guest"
 path = "src/bin/windows_sandbox_guest/portable_main.rs"
+
+[[bin]]
+name = "wxc-psec-pty"
+path = "src/bin/psec_pty.rs"
+test = false
 
 [[bin]]
 name = "wxc-wslc-daemon"
@@ -92,7 +98,14 @@ sha2.workspace = true
 uuid.workspace = true
 zip = { version = "9", default-features = false, features = ["deflate"], optional = true }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.4", features = ["process"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+globset = "0.4.19"
+
 [dev-dependencies]
+globset = "0.4.19"
 filetime = "0.2"
 libloading = "0.8"
 quick-xml.workspace = true

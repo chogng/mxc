@@ -78,7 +78,10 @@ impl ProviderMonitor {
             };
             // Signalling a reaped child could reach an unrelated process that
             // inherited its pid; holding the lock keeps the answer true.
-            if matches!(child.try_wait(), Ok(None)) {
+            if matches!(
+                crate::mxc_common::sandbox_process::poll_child_exit(&child),
+                Ok(None)
+            ) {
                 let _ = if group {
                     group_kill(&mut child)
                 } else {

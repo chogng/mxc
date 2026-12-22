@@ -121,7 +121,7 @@
 //! stream they did not take.
 //!
 //! [`v1::spawn_with_pty`] allocates a caller-controlled PTY for create-and-run
-//! execution on supported backends, including IsolationSession, Bubblewrap, LXC,
+//! execution on supported backends, including ProcessContainer, IsolationSession, Bubblewrap, LXC,
 //! and Seatbelt direct execution.
 //! [`v1::container::spawn_in_container_with_pty`] does the same for a process in
 //! an existing IsolationSession container. Unsupported backends reject the
@@ -205,7 +205,9 @@ mod configs;
 mod dev;
 mod options;
 mod policy;
+mod restricted;
 mod sandbox;
+mod seatbelt_restrictions;
 mod state_aware_sdk;
 
 mod telemetry;
@@ -302,6 +304,37 @@ pub mod v1 {
         }
     }
 
+    pub use crate::mxc_common::cmdline::{cmdline_from_argv_for_context, CommandLineContext};
+    pub use crate::mxc_common::filesystem_object::{
+        compare_existing_filesystem_objects, ExistingObjectComparison,
+    };
+    pub use crate::seatbelt_restrictions::{FilesystemRestriction, FilesystemRestrictionAccess};
+    /// Scoped ACL journals for hosts that explicitly authorize account-based isolation.
+    #[cfg(windows)]
+    pub mod filesystem_acl {
+        pub use crate::mxc_common::filesystem_dacl::{
+            recover_orphaned_state_in, DaclError, DaclManager, RecoveryReport,
+        };
+        pub use crate::mxc_common::filesystem_object::FilesystemPolicyError;
+
+        /// Checks the caller's ability to delegate the requested path authority.
+        pub fn check_delegation(
+            policy: &super::FilesystemPolicy,
+        ) -> Result<(), FilesystemPolicyError> {
+            crate::mxc_common::filesystem_access::check_delegation(
+                &crate::mxc_common::models::ContainerPolicy {
+                    readwrite_paths: policy.readwrite_paths.clone(),
+                    readonly_paths: policy.readonly_paths.clone(),
+                    denied_paths: policy.denied_paths.clone(),
+                    ..Default::default()
+                },
+            )
+        }
+    }
+    #[cfg(windows)]
+    pub use crate::mxc_common::system_dir::resolve_system_directory;
+    pub use crate::restricted::{prepare_restricted, RestrictedLaunch, RestrictedLaunchOptions};
+
     pub use crate::policy::{
         ClipboardPolicy, ContainerRequest, Containment, FilesystemPolicy, NetworkAction,
         NetworkEgressPolicy, NetworkIngressPolicy, NetworkPeerPolicy, NetworkPolicy,
@@ -338,6 +371,9 @@ pub mod v1 {
     }
 
     /// Spawn a [`ContainerRequest`] attached to a caller-controlled PTY.
+    ///
+    /// On Windows, ProcessContainer requires native PSEC and the SDK's
+    /// matching `wxc-psec-pty.exe` beside the application.
     pub fn spawn_with_pty(
         request: ContainerRequest,
         options: SpawnWithPtyOptions,
@@ -346,6 +382,19 @@ pub mod v1 {
         let prepared = crate::policy::prepare_creation_request(&request, options.telemetry)?;
         crate::mxc_engine::spawn_with_pty(&prepared.inner, options.size.into())
             .and_then(MxcPtyProcess::new)
+    }
+
+    /// Role handled by hosts that embed the SDK's Windows PSEC PTY executor.
+    #[cfg(windows)]
+    pub const PSEC_PTY_EXECUTOR_ARGUMENT: &str = crate::mxc_engine::psec_pty::HELPER_ARGUMENT;
+
+    /// Run the SDK's Windows PSEC PTY executor. Pass the role argument
+    /// followed by its arguments, excluding the executable name.
+    #[cfg(windows)]
+    pub fn run_psec_pty_executor(
+        args: impl IntoIterator<Item = std::ffi::OsString>,
+    ) -> std::io::Result<()> {
+        crate::mxc_engine::psec_pty::run_helper(args)
     }
 
     /// Spawn a [`ContainerRequest`] with stdio and other controls chosen in [`SpawnExtendedOptions`].
