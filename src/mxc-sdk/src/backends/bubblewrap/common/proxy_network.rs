@@ -166,7 +166,10 @@ slirp_sandbox="${10}"
 # Dash redirections need fixed single-digit descriptors.
 # 3 carries the sandbox PID and reaches EOF if the parent exits before sending it.
 # 4 controls slirp's lifetime.
+# Only the shell writes wakeups. The files remain the readiness authority.
+exec 6>&1 >/dev/null
 printf ready > "$state_dir/userns.ready"
+printf . >&6
 if ! IFS= read -r child_pid <&3; then
     child_pid="${child_pid:-}"
 fi
@@ -205,12 +208,15 @@ fi
     "$child_pid" tap0 &
 slirp_pid=$!
 trap 'kill "$slirp_pid" 2>/dev/null || true' TERM INT
+# Avoid a full retry interval on the common fast slirp startup.
+retry_delay=0.003
 while [ ! -s "$state_dir/slirp.internal" ]; do
     if ! kill -0 "$slirp_pid" 2>/dev/null; then
         echo "slirp4netns exited before signalling readiness" >&2
         exit 1
     fi
-    "$sleep" 0.01
+    "$sleep" "$retry_delay"
+    retry_delay=0.01
 done
 
 conntrack_hint="mxc: could not install the sandbox network policy. If the error above says \
@@ -233,6 +239,7 @@ for payload in "$state_dir"/rules.v6.*; do
 done
 
 printf ready > "$state_dir/slirp.ready"
+printf . >&6
 wait "$slirp_pid"
 "#;
 
@@ -872,7 +879,7 @@ impl ProxyNetworkNamespace {
             .args(tools.supervisor_arguments())
             .arg(slirp_sandbox)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::from(stderr))
             // Its own group, so a failed startup can kill every descendant.
             .process_group(0);
@@ -1107,6 +1114,7 @@ impl ProxyNetworkNamespace {
         self.pid_writer.take();
         self.exit_writer.take();
         let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+        self.supervisor.wait_for_shutdown(deadline);
         loop {
             match self.supervisor.poll() {
                 Ok(Some(status)) => {
@@ -1125,7 +1133,8 @@ impl ProxyNetworkNamespace {
                     return;
                 }
                 Ok(None) if Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(10));
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    thread::sleep(remaining.min(Duration::from_millis(10)));
                 }
                 Ok(None) => {
                     logger.log_line(&format!(
@@ -2175,7 +2184,7 @@ pub(crate) fn probe_private_namespaces(
 }
 
 #[cfg(test)]
-const EXPECTED_SUPERVISOR_SCRIPT_DIGEST: u64 = 0xc1a5_bc1d_c051_a6fd;
+const EXPECTED_SUPERVISOR_SCRIPT_DIGEST: u64 = 0x9015_2d3e_fe1e_c7b5;
 
 /// Every external command [`SUPERVISOR_SCRIPT`] runs, each of which the
 /// pre-flight walk must check.
@@ -2438,7 +2447,7 @@ fn wait_for_file(
                 stderr_detail(stderr_path)
             ));
         }
-        thread::sleep(Duration::from_millis(10));
+        child.wait_for_notification(deadline);
     }
 }
 
@@ -2584,6 +2593,52 @@ impl Supervisor {
 
     fn id(&self) -> u32 {
         self.child.id()
+    }
+
+    /// A pidfd wakes on exit without reaping the leader before group cleanup.
+    /// Unsupported kernels, restricted hosts and interrupted waits fall back
+    /// to the caller's bounded exit checks.
+    fn wait_for_shutdown(&self, deadline: Instant) {
+        use rustix::process::{pidfd_open, Pid, PidfdFlags};
+
+        if self.exit.is_some() {
+            return;
+        }
+        let Ok(fd) = pidfd_open(Pid::from_child(&self.child), PidfdFlags::empty()) else {
+            return;
+        };
+        let mut fds = [PollFd::new(fd.as_fd(), PollFlags::POLLIN)];
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        let _ = poll(
+            &mut fds,
+            u16::try_from(timeout.as_millis()).unwrap_or(u16::MAX),
+        );
+    }
+
+    /// A byte only wakes the metadata check. A tool exit, a stale notification
+    /// or a dropped pipe cannot stand in for a completed rule installation.
+    fn wait_for_notification(&mut self, deadline: Instant) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let delay = remaining.min(Duration::from_millis(10));
+        if let Some(pipe) = self.child.stdout.as_mut() {
+            let mut fds = [PollFd::new(pipe.as_fd(), PollFlags::POLLIN)];
+            match poll(&mut fds, delay.as_millis().max(1) as u16) {
+                Ok(0) | Err(Errno::EINTR) => return,
+                Ok(_)
+                    if fds[0]
+                        .revents()
+                        .is_some_and(|events| events.contains(PollFlags::POLLIN)) =>
+                {
+                    // This is the only reader of the supervisor's pipe.
+                    if matches!(pipe.read(&mut [0]), Ok(1)) {
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+        // A hung-up pipe remains readable. Pace checks while awaiting exit.
+        thread::sleep(delay);
     }
 
     /// The exit status once the supervisor has exited.
@@ -6049,6 +6104,28 @@ exec sleep 30
             pid_writer: Some(File::from(pid_writer)),
             _exit_writer: exit_writer,
         }
+    }
+
+    #[test]
+    fn a_wakeup_and_clean_exit_do_not_replace_the_ready_file() {
+        let dir = tempfile::tempdir().expect("state directory");
+        let child = Command::new("sh")
+            .args(["-c", "printf ."])
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .expect("start supervisor");
+        let mut supervisor = Supervisor::new(child);
+        let error = wait_for_file(
+            dir.path().join("slirp.ready"),
+            &mut supervisor,
+            &dir.path().join("supervisor.stderr"),
+            "network rules",
+            Duration::from_secs(5),
+        )
+        .expect_err("a wakeup alone cannot authorize startup");
+        assert!(error.contains("exited during startup"), "{error}");
+        assert!(supervisor.exit.expect("reaped supervisor").success());
     }
 
     #[test]

@@ -45,7 +45,7 @@ pub(crate) fn wait_for_capability_drop(child_pid: u32, launcher: &Child) -> Resu
             ));
         }
         let delay = if now < fast_until {
-            Duration::from_millis(2)
+            Duration::from_millis(1)
         } else {
             Duration::from_millis(10)
         };
