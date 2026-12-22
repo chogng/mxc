@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use std::io::Read;
 use std::process::Child;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -11,12 +12,19 @@ pub(crate) fn wait_for_capability_drop(child_pid: u32, launcher: &Child) -> Resu
     let path = format!("/proc/{child_pid}/status");
     let start = Instant::now();
     let deadline = start + STARTUP_TIMEOUT;
-    // The PID can arrive just before bwrap clears its capabilities.
-    let fast_until = start + Duration::from_millis(10);
+    // The PID usually arrives a few milliseconds before bwrap drops its capabilities.
+    // Bound the extra /proc reads if a launcher stalls.
+    let fast_until = start + Duration::from_millis(20);
+    let mut status = String::with_capacity(4096);
     loop {
-        let status = std::fs::read_to_string(&path).map_err(|error| {
-            format!("Bubblewrap: could not read the sandbox's capabilities from {path}: {error}")
-        })?;
+        status.clear();
+        std::fs::File::open(&path)
+            .and_then(|mut file| file.read_to_string(&mut status))
+            .map_err(|error| {
+                format!(
+                    "Bubblewrap: could not read the sandbox's capabilities from {path}: {error}"
+                )
+            })?;
         if capabilities_dropped(&status)? {
             return Ok(());
         }
@@ -37,7 +45,7 @@ pub(crate) fn wait_for_capability_drop(child_pid: u32, launcher: &Child) -> Resu
             ));
         }
         let delay = if now < fast_until {
-            Duration::from_micros(500)
+            Duration::from_millis(2)
         } else {
             Duration::from_millis(10)
         };

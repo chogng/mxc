@@ -656,7 +656,7 @@ impl BwrapStartup {
     pub(crate) fn child_pid(&mut self, child: &Child) -> Result<u32, String> {
         set_nonblocking(self.info_reader.as_raw_fd())?;
         let deadline = Instant::now() + STARTUP_TIMEOUT;
-        let mut json = Vec::new();
+        let mut json = Vec::with_capacity(512);
         let mut chunk = [0_u8; 512];
 
         loop {
@@ -664,6 +664,14 @@ impl BwrapStartup {
                 Ok(0) => true,
                 Ok(count) => {
                     json.extend_from_slice(&chunk[..count]);
+                    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&json) {
+                        let pid = value.get("child-pid").and_then(|pid| pid.as_u64()).ok_or_else(|| {
+                            format!("Bubblewrap: bwrap child information omitted 'child-pid': {value}")
+                        })?;
+                        return u32::try_from(pid).map_err(|_| {
+                            format!("Bubblewrap: bwrap reported an out-of-range child PID: {pid}")
+                        });
+                    }
                     false
                 }
                 Err(error)
@@ -674,20 +682,9 @@ impl BwrapStartup {
                 Err(error) => {
                     return Err(format!(
                         "Bubblewrap: failed to read bwrap child information: {error}"
-                    ));
+                    ))
                 }
             };
-
-            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&json) {
-                if let Some(pid) = value.get("child-pid").and_then(|pid| pid.as_u64()) {
-                    return u32::try_from(pid).map_err(|_| {
-                        format!("Bubblewrap: bwrap reported an out-of-range child PID: {pid}")
-                    });
-                }
-                return Err(format!(
-                    "Bubblewrap: bwrap child information omitted 'child-pid': {value}"
-                ));
-            }
 
             if has_exited_unreaped(child.id())
                 .map_err(|error| format!("Bubblewrap: failed to inspect bwrap startup: {error}"))?
